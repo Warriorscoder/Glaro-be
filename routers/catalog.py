@@ -63,3 +63,25 @@ async def get_catalog(supabase: Client = Depends(get_supabase)):
         signals = []
 
     return {"niches": niches, "countries": countries, "signals": signals}
+
+
+@router.get("/signals")
+async def get_signals_catalog(supabase: Client = Depends(get_supabase)):
+    """
+    Get all active signals (is_active = True) for the public-facing Signal Library.
+    """
+    try:
+        res = (
+            supabase.table("signals")
+            .select("id, name, slug, category, description, type, dependencies")
+            .eq("is_active", True)
+            .order("name")
+            .execute()
+        )
+        return res.data or []
+    except Exception as e:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.error(f"Error fetching signals catalog: {e}")
+        return []
+
