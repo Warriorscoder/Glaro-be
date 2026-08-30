@@ -1,6 +1,14 @@
+"""Auth-gated sheet export.
+
+Replaces the dataset_leads -> leads path. A sheet row is a store, once, and the
+CSV carries the evidence and the opener because those are what the product is
+sold on — a buyer should be able to spot-check three rows and trust the rest.
+"""
+
 import csv
 import io
 import logging
+from typing import Any
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -8,282 +16,223 @@ from supabase import Client
 
 logger = logging.getLogger(__name__)
 
+# Ordered the way a buyer reads a row: who the store is, why it qualifies,
+# what to say, how to reach them.
+CSV_COLUMNS = [
+    "store_name", "url", "country", "niche",
+    "maturity_tier", "product_count", "avg_price_usd", "currency",
+    "contact_email", "contact_source",
+    "signals", "signal_count", "angle", "evidence",
+    "last_checked_at",
+]
 
-async def stream_csv(
-    dataset_id: str, user_id: str, supabase: Client
-) -> StreamingResponse:
-    """
-    Auth-gated CSV export. Verifies the user has a completed purchase for this
-    dataset before streaming the CSV.
-    """
-    # ── Authorisation check ──
-    try:
-        purchase_res = (
-            supabase.table("purchases")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("dataset_id", dataset_id)
-            .eq("status", "completed")
-            .execute()
-        )
-    except Exception as e:
-        logger.error(f"DB error checking purchase auth: {e}")
-        raise HTTPException(status_code=500, detail="Database error.")
-
-    if not purchase_res.data:
-        raise HTTPException(
-            status_code=403,
-            detail="You have not purchased this dataset.",
-        )
-
-    # ── Fetch all leads ──
-    try:
-        dl_response = (
-            supabase.table("dataset_leads")
-            .select("lead_id")
-            .eq("dataset_id", dataset_id)
-            .execute()
-        )
-    except Exception as e:
-        logger.error(f"DB error fetching dataset_leads: {e}")
-        raise HTTPException(status_code=500, detail="Database error fetching leads.")
-
-    lead_ids = [row["lead_id"] for row in dl_response.data]
-
-    if not lead_ids:
-        raise HTTPException(status_code=404, detail="No leads found for this dataset.")
-
-    try:
-        leads_res = (
-            supabase.table("leads")
-            .select("stores:stores!fk_leads_store(name, url, country, niche, product_count, avg_price), signals(name)")
-            .in_("id", lead_ids)
-            .execute()
-        )
-    except Exception as e:
-        logger.error(f"DB error fetching leads: {e}")
-        raise HTTPException(status_code=500, detail="Database error building CSV.")
-
-    # ── Build CSV ──
-    stream = io.StringIO()
-    writer = csv.writer(stream)
-    writer.writerow(
-        ["Store Name", "Store URL", "Country", "Niche", "Signal", "Product Count", "Avg Price (USD)"]
-    )
-
-    for lead in leads_res.data:
-        store = lead.get("stores")
-        sig = lead.get("signals") or {}
-        signal_name = sig.get("name") or lead.get("signal") or ""
-        if store:
-            writer.writerow(
-                [
-                    store.get("name", ""),
-                    store.get("url", ""),
-                    store.get("country", ""),
-                    store.get("niche", ""),
-                    signal_name,
-                    store.get("product_count", ""),
-                    store.get("avg_price", ""),
-                ]
-            )
-
-    stream.seek(0)
-    csv_content = stream.getvalue()
-
-    response = StreamingResponse(
-        iter([csv_content]),
-        media_type="text/csv",
-    )
-    response.headers["Content-Disposition"] = (
-        f'attachment; filename="leads_{dataset_id[:8]}.csv"'
-    )
-    return response
+STORE_FIELDS = (
+    "id,name,url,domain,country,niche,product_count,avg_price_usd,currency,"
+    "maturity_tier,contact_email,contact_source,last_checked_at"
+)
 
 
-async def get_user_purchases(user_id: str, supabase: Client) -> list:
-    """Returns all completed purchases for a user, joined with dataset metadata."""
+def _assert_purchased(supabase: Client, sheet_id: str, user_id: str) -> None:
     try:
         res = (
             supabase.table("purchases")
-            .select(
-                "id, dataset_id, payment_method, status, created_at, name, "
-                "datasets(niche, country, signal_id, total_leads, price_inr, price_usd)"
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("sheet_id", sheet_id)
+            .eq("status", "completed")
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Purchase check failed for sheet %s: %s", sheet_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    if not res.data:
+        raise HTTPException(status_code=403, detail="You have not purchased this sheet.")
+
+
+def _flatten_evidence(evidence: Any) -> str:
+    """Evidence as one readable cell: what we checked, and what we saw."""
+    if not isinstance(evidence, dict):
+        return ""
+    parts = []
+    for slug, payload in sorted(evidence.items()):
+        if not isinstance(payload, dict):
+            continue
+        detail = (
+            payload.get("checked_vendors")
+            or payload.get("faults")
+            or payload.get("source")
+            or payload.get("caveat")
+        )
+        if isinstance(detail, list):
+            detail = ", ".join(str(d) for d in detail)
+        if detail:
+            parts.append(f"{slug}: {detail}")
+        elif payload.get("blog_article_count") is not None:
+            parts.append(f"{slug}: {payload['blog_article_count']} articles in sitemap")
+    return " ;; ".join(parts)
+
+
+async def stream_csv(sheet_id: str, user_id: str, supabase: Client) -> StreamingResponse:
+    """Stream a purchased sheet as CSV."""
+    _assert_purchased(supabase, sheet_id, user_id)
+
+    try:
+        rows_res = (
+            supabase.table("sheet_rows")
+            .select("store_id,signals,evidence,angle")
+            .eq("sheet_id", sheet_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Sheet row fetch failed for %s: %s", sheet_id, exc)
+        raise HTTPException(status_code=500, detail="Database error building CSV.")
+
+    rows = rows_res.data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="This sheet has no rows.")
+
+    stores: dict[str, dict] = {}
+    ids = [r["store_id"] for r in rows]
+    for start in range(0, len(ids), 200):
+        try:
+            res = (
+                supabase.table("stores")
+                .select(STORE_FIELDS)
+                .in_("id", ids[start:start + 200])
+                .execute()
             )
+        except Exception as exc:
+            logger.error("Store fetch failed for sheet %s: %s", sheet_id, exc)
+            raise HTTPException(status_code=500, detail="Database error building CSV.")
+        for store in res.data or []:
+            stores[store["id"]] = store
+
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(CSV_COLUMNS)
+
+    for row in rows:
+        store = stores.get(row["store_id"]) or {}
+        signals = row.get("signals") or []
+        writer.writerow([
+            store.get("name") or store.get("domain") or "",
+            store.get("url") or "",
+            store.get("country") or "",
+            store.get("niche") or "",
+            store.get("maturity_tier") or "",
+            store.get("product_count") if store.get("product_count") is not None else "",
+            store.get("avg_price_usd") if store.get("avg_price_usd") is not None else "",
+            store.get("currency") or "",
+            store.get("contact_email") or "",
+            store.get("contact_source") or "",
+            " | ".join(signals),
+            len(signals),
+            row.get("angle") or "",
+            _flatten_evidence(row.get("evidence")),
+            store.get("last_checked_at") or "",
+        ])
+
+    stream.seek(0)
+    return StreamingResponse(
+        iter([stream.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="sheet-{sheet_id[:8]}.csv"'},
+    )
+
+
+async def get_user_purchases(user_id: str, supabase: Client) -> list:
+    """Completed purchases with their sheet metadata."""
+    try:
+        res = (
+            supabase.table("purchases")
+            .select("id,sheet_id,payment_method,created_at,name,"
+                    "sheets(niche,country,signal_slugs,total_rows,price_inr,price_usd)")
             .eq("user_id", user_id)
             .eq("status", "completed")
             .order("created_at", desc=True)
             .execute()
         )
-    except Exception as e:
-        err_msg = str(e)
-        if "42703" in err_msg or "column purchases.name" in err_msg or "name" in err_msg:
-            logger.info("Missing 'name' column in purchases table. Falling back to query without 'name'.")
-            try:
-                res = (
-                    supabase.table("purchases")
-                    .select(
-                        "id, dataset_id, payment_method, status, created_at, "
-                        "datasets(niche, country, signal_id, total_leads, price_inr, price_usd)"
-                    )
-                    .eq("user_id", user_id)
-                    .eq("status", "completed")
-                    .order("created_at", desc=True)
-                    .execute()
-                )
-            except Exception as ex:
-                logger.error(f"Fallback DB query failed: {ex}")
-                raise HTTPException(status_code=500, detail="Failed to fetch purchases.")
-        else:
-            logger.error(f"DB error fetching purchases for user {user_id}: {e}")
-            raise HTTPException(status_code=500, detail="Failed to fetch purchases.")
+    except Exception as exc:
+        logger.error("Purchase fetch failed for user %s: %s", user_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
 
-    signal_ids = {
-        d.get("signal_id")
-        for d in ((p.get("datasets") or {}) for p in (res.data or []))
-        if d.get("signal_id")
-    }
-    signal_map = {}
-    if signal_ids:
-        try:
-            sig_res = (
-                supabase.table("signals")
-                .select("id, name")
-                .in_("id", list(signal_ids))
-                .execute()
-            )
-            signal_map = {row["id"]: row.get("name", "") for row in (sig_res.data or [])}
-        except Exception as e:
-            logger.warning(f"Could not resolve signal names for purchases: {e}")
-
-    purchases = []
-    for p in res.data:
-        d = p.get("datasets") or {}
-        purchases.append(
-            {
-                "id": p["id"],
-                "dataset_id": p["dataset_id"],
-                "name": p.get("name"),
-                "niche": d.get("niche", ""),
-                "country": d.get("country", ""),
-                "signal": signal_map.get(d.get("signal_id"), "Unknown Signal"),
-                "total_leads": d.get("total_leads", 0),
-                "price_inr": d.get("price_inr"),
-                "price_usd": d.get("price_usd"),
-                "payment_method": p.get("payment_method"),
-                "purchase_date": p["created_at"],
-            }
-        )
-    return purchases
+    out = []
+    for row in res.data or []:
+        sheet = row.get("sheets") or {}
+        out.append({
+            "id": row["id"],
+            "sheet_id": row.get("sheet_id"),
+            "name": row.get("name"),
+            "niche": sheet.get("niche"),
+            "country": sheet.get("country"),
+            "signals": sheet.get("signal_slugs") or [],
+            "total_rows": sheet.get("total_rows") or 0,
+            "price_inr": sheet.get("price_inr"),
+            "price_usd": sheet.get("price_usd"),
+            "payment_method": row.get("payment_method"),
+            "purchase_date": row.get("created_at"),
+        })
+    return out
 
 
 async def rename_purchase(
     purchase_id: str, user_id: str, name: str, supabase: Client
 ) -> dict:
-    """Renames a purchase record for the user, verifying ownership."""
     try:
-        check_res = (
+        res = (
             supabase.table("purchases")
-            .select("id")
+            .update({"name": name})
             .eq("id", purchase_id)
             .eq("user_id", user_id)
             .execute()
         )
-    except Exception as e:
-        logger.error(f"DB error checking purchase for rename: {e}")
+    except Exception as exc:
+        logger.error("Rename failed for purchase %s: %s", purchase_id, exc)
         raise HTTPException(status_code=500, detail="Database error.")
 
-    if not check_res.data:
-        raise HTTPException(
-            status_code=404,
-            detail="Purchase not found or access denied.",
-        )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Purchase not found.")
+    return {"message": "Renamed.", "name": name}
 
+
+async def get_purchase_rows(purchase_id: str, user_id: str, supabase: Client) -> list:
+    """Rows of a purchased sheet, for previewing in-app before download."""
     try:
-        supabase.table("purchases").update({"name": name}).eq("id", purchase_id).execute()
-    except Exception as e:
-        err_msg = str(e)
-        if "42703" in err_msg or "column purchases.name" in err_msg or "name" in err_msg:
-            raise HTTPException(
-                status_code=400,
-                detail="Dataset renaming is disabled because the database schema has not been updated. "
-                       "Please run the SQL migration (02_add_name_to_purchases.sql) in your Supabase editor."
-            )
-        logger.error(f"DB error renaming purchase {purchase_id}: {e}")
-        raise HTTPException(status_code=500, detail="Failed to rename purchase.")
-
-    return {"success": True, "message": "Purchase renamed successfully."}
-
-
-async def get_purchase_leads(
-    purchase_id: str, user_id: str, supabase: Client
-) -> list:
-    """Returns all leads for a purchased dataset, joined with store and signal info."""
-    try:
-        purchase_res = (
+        purchase = (
             supabase.table("purchases")
-            .select("dataset_id")
+            .select("sheet_id")
             .eq("id", purchase_id)
             .eq("user_id", user_id)
             .eq("status", "completed")
             .execute()
         )
-    except Exception as e:
-        logger.error(f"DB error checking purchase for leads: {e}")
+    except Exception as exc:
+        logger.error("Purchase lookup failed for %s: %s", purchase_id, exc)
         raise HTTPException(status_code=500, detail="Database error.")
 
-    if not purchase_res.data:
-        raise HTTPException(
-            status_code=403,
-            detail="You have not purchased this dataset or it does not exist.",
-        )
+    if not purchase.data:
+        raise HTTPException(status_code=404, detail="Purchase not found.")
 
-    dataset_id = purchase_res.data[0]["dataset_id"]
-
+    sheet_id = purchase.data[0]["sheet_id"]
     try:
-        dl_response = (
-            supabase.table("dataset_leads")
-            .select("lead_id")
-            .eq("dataset_id", dataset_id)
+        rows = (
+            supabase.table("sheet_rows")
+            .select("store_id,signals,evidence,angle")
+            .eq("sheet_id", sheet_id)
             .execute()
-        )
-    except Exception as e:
-        logger.error(f"DB error fetching dataset_leads: {e}")
+        ).data or []
+        if not rows:
+            return []
+        stores = (
+            supabase.table("stores")
+            .select(STORE_FIELDS)
+            .in_("id", [r["store_id"] for r in rows])
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.error("Purchase rows failed for %s: %s", purchase_id, exc)
         raise HTTPException(status_code=500, detail="Database error.")
 
-    lead_ids = [row["lead_id"] for row in dl_response.data]
-    if not lead_ids:
-        return []
-
-    try:
-        leads_res = (
-            supabase.table("leads")
-            .select(
-                "id, "
-                "stores:stores!fk_leads_store(name, url, country, niche, product_count, avg_price), "
-                "signals(name)"
-            )
-            .in_("id", lead_ids)
-            .execute()
-        )
-    except Exception as e:
-        logger.error(f"DB error fetching lead details: {e}")
-        raise HTTPException(status_code=500, detail="Database error.")
-
-    leads = []
-    for lead in (leads_res.data or []):
-        store = lead.get("stores") or {}
-        sig = lead.get("signals") or {}
-        signal_name = sig.get("name") or lead.get("signal") or ""
-        leads.append({
-            "id": lead["id"],
-            "store_name": store.get("name", ""),
-            "url": store.get("url", ""),
-            "country": store.get("country", ""),
-            "niche": store.get("niche", ""),
-            "signal": signal_name,
-            "product_count": store.get("product_count"),
-            "avg_price": store.get("avg_price"),
-        })
-    return leads
-
+    by_id = {s["id"]: s for s in stores}
+    return [{**(by_id.get(r["store_id"]) or {}), **r} for r in rows]

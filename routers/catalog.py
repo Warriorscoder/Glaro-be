@@ -14,13 +14,16 @@ router = APIRouter(prefix="/api", tags=["Catalog"])
 async def get_catalog(supabase: Client = Depends(get_supabase)):
     """
     Distinct niches and countries from stores, plus active signals for multi-select UIs.
+
+    Only active stores contribute, so dead and unreachable ones do not create
+    filter options that return nothing.
     """
     niches: list[str] = []
     countries: list[str] = []
     signals: list[dict] = []
 
     try:
-        n_res = supabase.table("stores").select("niche").execute()
+        n_res = supabase.table("stores").select("niche").eq("status", "active").execute()
         seen_n = set()
         for row in n_res.data or []:
             v = (row.get("niche") or "").strip()
@@ -32,7 +35,7 @@ async def get_catalog(supabase: Client = Depends(get_supabase)):
         pass
 
     try:
-        c_res = supabase.table("stores").select("country").execute()
+        c_res = supabase.table("stores").select("country").eq("status", "active").execute()
         seen_c = set()
         for row in c_res.data or []:
             v = (row.get("country") or "").strip()
@@ -46,7 +49,7 @@ async def get_catalog(supabase: Client = Depends(get_supabase)):
     try:
         s_res = (
             supabase.table("signals")
-            .select("id, name, description")
+            .select("id, slug, name, description")
             .order("name")
             .execute()
         )
@@ -54,6 +57,7 @@ async def get_catalog(supabase: Client = Depends(get_supabase)):
             signals.append(
                 {
                     "id": row["id"],
+                    "slug": row.get("slug"),
                     "name": row["name"],
                     "description": row.get("description"),
                 }
@@ -73,7 +77,7 @@ async def get_signals_catalog(supabase: Client = Depends(get_supabase)):
     try:
         res = (
             supabase.table("signals")
-            .select("id, name, slug, category, description, type, dependencies")
+            .select("id, slug, name, description")
             .eq("is_active", True)
             .order("name")
             .execute()

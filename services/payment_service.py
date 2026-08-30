@@ -44,7 +44,7 @@ async def create_razorpay_order(
             {
                 "amount": req.amount,
                 "currency": req.currency,
-                "receipt": req.dataset_id[:40],
+                "receipt": req.sheet_id[:40],
                 "payment_capture": 1,
             }
         )
@@ -88,7 +88,7 @@ async def verify_razorpay_payment(
         supabase.table("purchases").insert(
             {
                 "user_id": user["id"],
-                "dataset_id": req.dataset_id,
+                "sheet_id": req.sheet_id,
                 "payment_id": req.razorpay_payment_id,
                 "payment_method": "razorpay",
                 "status": "completed",
@@ -101,7 +101,7 @@ async def verify_razorpay_payment(
     return VerificationResponse(
         success=True,
         message="Payment verified successfully.",
-        dataset_id=req.dataset_id,
+        sheet_id=req.sheet_id,
     )
 
 
@@ -123,7 +123,7 @@ async def create_stripe_intent(
             currency=req.currency,
             automatic_payment_methods={"enabled": True},
             metadata={
-                "dataset_id": req.dataset_id,
+                "sheet_id": req.sheet_id,
                 "user_id": user["id"],
                 "user_email": user.get("email", ""),
             },
@@ -173,10 +173,10 @@ async def confirm_stripe_payment(
             status_code=403, detail="Payment does not belong to this user."
         )
 
-    # Check dataset_id matches
-    if intent.metadata.get("dataset_id") != req.dataset_id:
+    # Check sheet_id matches
+    if intent.metadata.get("sheet_id") != req.sheet_id:
         raise HTTPException(
-            status_code=400, detail="Dataset ID mismatch."
+            status_code=400, detail="Sheet ID mismatch."
         )
 
     # Record the purchase
@@ -192,7 +192,7 @@ async def confirm_stripe_payment(
             supabase.table("purchases").insert(
                 {
                     "user_id": user["id"],
-                    "dataset_id": req.dataset_id,
+                    "sheet_id": req.sheet_id,
                     "payment_id": req.payment_intent_id,
                     "payment_method": "stripe",
                     "status": "completed",
@@ -204,5 +204,5 @@ async def confirm_stripe_payment(
     return VerificationResponse(
         success=True,
         message="Stripe payment verified successfully.",
-        dataset_id=req.dataset_id,
+        sheet_id=req.sheet_id,
     )

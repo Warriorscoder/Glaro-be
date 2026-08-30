@@ -1,544 +1,783 @@
-import asyncio
+"""Admin API, rebuilt for the observation model.
+
+What changed and why:
+
+  * **Leads are gone.** A row is a store, once. The old model wrote one lead per
+    matched signal, so a store with 15 signals became 15 rows and inflated the
+    number the product was priced on.
+  * **Manual QA is gone.** `lead.status` (valid/broken) had no successor: the
+    pipeline now decides quality itself via fetch gating, computed confidence,
+    and abstention when detection cannot see vendors. `/review/*` replaces it
+    with the thing the pipeline *cannot* do for itself — adjudicating whether a
+    detection was right. Those judgements persist as the precision corpus.
+  * **Scraper flags all changed.** Every argument the old `/scraper/run` passed
+    was removed in the v2 rebuild, and a bad flag fails into a log file rather
+    than raising, so this returned 200 while nothing ran.
+"""
+
+import csv
+import io
 import logging
 import os
+import re
 import subprocess
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from supabase import Client
 
-from config import Settings, get_settings
 from dependencies import get_current_admin, get_supabase
+from models.requests import ScraperRunRequest, SheetQuery, SignalLabelRequest
+from services import sheet_service
+from services.scraper_bridge import (
+    DETECTOR_VERSION,
+    MIN_SIGNAL_SCORE,
+    SIGNAL_SLUGS,
+    SIGNAL_WEIGHTS,
+    STORE_FRESHNESS_DAYS,
+)
 
 router = APIRouter(prefix="/api/admin", tags=["Admin"])
 logger = logging.getLogger(__name__)
 
-# --- Models ---
-class ScraperRequest(BaseModel):
-    niche: str
-    country: str
-    signal: Optional[str] = None
-    all_signals: bool = True
-    limit: int = 50
-    concurrency: Optional[int] = None
-    retry_attempts: Optional[int] = None
+LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
 
-class RefreshStaleRequest(BaseModel):
-    freshness_threshold: int = 30
-    concurrency: int = 5
-    retry_attempts: int = 2
+SCRAPER_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "scraper")
+)
 
-class RetryStoreRequest(BaseModel):
-    url: str
-    niche: Optional[str] = "Unknown"
-    country: Optional[str] = "Unknown"
+# Sourced from the scraper's own config, not duplicated. The cadence is also
+# the detection latency for an install/uninstall event.
+STALE_DAYS = STORE_FRESHNESS_DAYS
+
+# Only markets we sell. US discovery applies no structural market filter, so
+# European and Canadian stores enter the catalog and can never become rows;
+# without this they are re-crawled every cycle forever.
+SELLABLE_COUNTRIES = ["USA", "Australia"]
+
+# One refresh pass is ~20s/store at concurrency 3. Capped so a run cannot
+# outlive the in-memory task handle it is tracked by.
+REFRESH_BATCH_CAP = 400
+
+active_tasks: dict[str, subprocess.Popen] = {}
+
 
 class UserRoleUpdate(BaseModel):
     is_admin: bool
 
-# --- Ensure log directory exists ---
-LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
-os.makedirs(LOG_DIR, exist_ok=True)
 
-# helper function to get signal id
-async def get_signal_id(signal_value: str, supabase: Client) -> str:
-    slug_res = supabase.table("signals").select("id").eq("slug", signal_value).limit(1).execute()
-    if slug_res.data:
-        return slug_res.data[0]["id"]
+class SignalToggle(BaseModel):
+    is_active: bool
 
-    name_res = supabase.table("signals").select("id").eq("name", signal_value).limit(1).execute()
-    if name_res.data:
-        return name_res.data[0]["id"]
 
-    raise HTTPException(status_code=400, detail=f"Signal '{signal_value}' not found")
+class RescoreRequest(BaseModel):
+    """Mirrors the `rescore.py` CLI. Re-runs detectors over stored fingerprints:
+    no network, no SerpAPI spend, appends rather than deletes."""
 
-# --- Endpoints: Users ---
+    dry_run: bool = True
+    only_stale_version: bool = True
 
-@router.get("/users")
-async def list_users(
+
+def _scraper_python() -> str:
+    """Prefer the scraper's own venv; fall back to whatever is running us."""
+    candidate = os.path.join(SCRAPER_DIR, "venv", "Scripts", "python.exe")
+    if os.path.exists(candidate):
+        return candidate
+    candidate = os.path.join(SCRAPER_DIR, "venv", "bin", "python")
+    if os.path.exists(candidate):
+        return candidate
+    return sys.executable
+
+
+# ── Overview ─────────────────────────────────────────────────────────────────
+
+@router.get("/overview")
+async def overview(
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
 ):
-    """List all users from profiles."""
+    """Pipeline health: coverage, freshness, spend, last run."""
+    def count(table: str, **filters) -> int:
+        try:
+            q = supabase.table(table).select("id", count="exact").limit(0)
+            for key, value in filters.items():
+                q = q.eq(key, value)
+            return q.execute().count or 0
+        except Exception as exc:
+            logger.error("Count failed for %s: %s", table, exc)
+            return 0
+
+    stale_cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_DAYS)).isoformat()
     try:
-        auth_res = supabase.auth.admin.list_users()
-        auth_users = (
-            getattr(auth_res, "users", None)
-            or (getattr(auth_res, "data", None) or {}).get("users", [])
-            or []
-        )
-        profiles_res = supabase.table("profiles").select("*").execute()
-        admins_res = supabase.table("admins").select("user_id").execute()
-        
-        profiles = list(profiles_res.data)
-        admin_ids = {str(row["user_id"]) for row in (admins_res.data or [])}
-        
-        # Merge email into profile dicts for frontend display
-        email_map = {
-            str(getattr(u, "id", "")): getattr(u, "email", "Unknown")
-            for u in auth_users
-        }
-        for p in profiles:
-            p["email"] = email_map.get(p["id"], "Unknown")
-            p["is_admin"] = p.get("is_admin", str(p["id"]) in admin_ids)
-            
-        return profiles
-    except Exception as e:
-        logger.error(f"Error fetching users: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not fetch users.",
-        )
+        stale = (supabase.table("stores").select("id", count="exact").limit(0)
+                 .or_(f"last_checked_at.is.null,last_checked_at.lt.{stale_cutoff}")
+                 .execute().count or 0)
+    except Exception:
+        stale = 0
+
+    coverage: dict[str, dict[str, int]] = {"by_country": {}, "by_niche": {}, "by_maturity": {}}
+    contactable = 0
+    try:
+        rows = (supabase.table("stores")
+                .select("country,niche,maturity_tier,contact_email").execute().data) or []
+        for row in rows:
+            for field, bucket in (("country", "by_country"), ("niche", "by_niche"),
+                                  ("maturity_tier", "by_maturity")):
+                key = (row.get(field) or "Unknown") or "Unknown"
+                coverage[bucket][key] = coverage[bucket].get(key, 0) + 1
+            if row.get("contact_email"):
+                contactable += 1
+    except Exception as exc:
+        logger.error("Coverage query failed: %s", exc)
+
+    total_stores = count("stores")
+    quota = await get_scraper_quota(admin, supabase)
+
+    last_run = None
+    try:
+        res = (supabase.table("scraper_runs").select("*")
+               .order("started_at", desc=True).limit(1).execute())
+        last_run = (res.data or [None])[0]
+    except Exception:
+        pass
+
+    return {
+        "stores": total_stores,
+        "observations": count("store_observations"),
+        "changes": count("store_changes"),
+        "sheets": count("sheets"),
+        "sheet_rows": count("sheet_rows"),
+        "stale_stores": stale,
+        "contactable_stores": contactable,
+        "contactable_pct": round(100 * contactable / total_stores, 1) if total_stores else 0,
+        "coverage": coverage,
+        "quota": quota,
+        "last_run": last_run,
+        "detector_version": DETECTOR_VERSION,
+    }
 
 
-@router.patch("/users/{user_id}/role")
-async def update_user_role(
-    user_id: str,
-    payload: UserRoleUpdate,
+# ── Stores ───────────────────────────────────────────────────────────────────
+
+STORE_LIST_FIELDS = (
+    "id,domain,url,name,country,niche,status,maturity_tier,maturity_score,"
+    "product_count,avg_price_usd,currency,contact_email,contact_source,last_checked_at"
+)
+
+
+@router.get("/stores")
+async def list_stores(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+    country: Optional[str] = None,
+    niche: Optional[str] = None,
+    maturity: Optional[str] = None,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    has_contact: Optional[bool] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+):
+    page = max(1, page)
+    page_size = min(max(1, page_size), 200)
+    start = (page - 1) * page_size
+
+    try:
+        q = supabase.table("stores").select(STORE_LIST_FIELDS, count="exact")
+        if country:
+            q = q.eq("country", country)
+        if niche:
+            q = q.eq("niche", niche)
+        if maturity:
+            q = q.eq("maturity_tier", maturity)
+        if status_filter:
+            q = q.eq("status", status_filter)
+        if has_contact is True:
+            q = q.not_.is_("contact_email", "null")
+        elif has_contact is False:
+            q = q.is_("contact_email", "null")
+        if search:
+            q = q.ilike("domain", f"%{search}%")
+        res = q.order("last_checked_at", desc=True).range(start, start + page_size - 1).execute()
+    except Exception as exc:
+        logger.error("Store list failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error loading stores.")
+
+    stores = res.data or []
+    # Attach the latest signal set without dragging fingerprints along.
+    signals_by_store: dict[str, list[str]] = {}
+    if stores:
+        try:
+            obs = (supabase.table("store_observations")
+                   .select("store_id,signals,observed_at")
+                   .in_("store_id", [s["id"] for s in stores])
+                   .order("observed_at", desc=True).execute().data) or []
+            for row in obs:
+                signals_by_store.setdefault(row["store_id"], row.get("signals") or [])
+        except Exception as exc:
+            logger.error("Signal attach failed: %s", exc)
+
+    for store in stores:
+        store["signals"] = signals_by_store.get(store["id"], [])
+
+    return {"items": stores, "total": res.count or 0, "page": page, "page_size": page_size}
+
+
+@router.get("/stores/{store_id}")
+async def store_detail(
+    store_id: str,
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
 ):
-    if user_id == str(admin["id"]):
-        raise HTTPException(status_code=400, detail="Cannot modify your own role.")
-
+    """Store plus its observation history, evidence, and change log."""
     try:
-        if payload.is_admin:
-            supabase.table("admins").insert({"user_id": user_id}).execute()
+        store_res = supabase.table("stores").select("*").eq("id", store_id).execute()
+    except Exception as exc:
+        logger.error("Store fetch failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+    if not store_res.data:
+        raise HTTPException(status_code=404, detail="Store not found.")
+
+    # The fingerprint is large JSONB — fetch it only for the newest observation.
+    try:
+        timeline = (supabase.table("store_observations")
+                    .select("id,observed_at,signals,signal_detail,attributes,"
+                            "fetch_quality,detector_version,scraper_version")
+                    .eq("store_id", store_id)
+                    .order("observed_at", desc=True).limit(25).execute().data) or []
+        changes = (supabase.table("store_changes")
+                   .select("change_type,vendor,detected_at")
+                   .eq("store_id", store_id)
+                   .order("detected_at", desc=True).limit(50).execute().data) or []
+        labels = (supabase.table("signal_labels")
+                  .select("signal_slug,verdict,note,labelled_at")
+                  .eq("store_id", store_id).execute().data) or []
+    except Exception as exc:
+        logger.error("Store detail failed for %s: %s", store_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    return {
+        "store": store_res.data[0],
+        "observations": timeline,
+        "changes": changes,
+        "labels": {row["signal_slug"]: row for row in labels},
+    }
+
+
+@router.get("/stores/{store_id}/fingerprint")
+async def store_fingerprint(
+    store_id: str,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """The raw detection record. Separate endpoint because it is large."""
+    try:
+        res = (supabase.table("store_observations").select("fingerprint,observed_at")
+               .eq("store_id", store_id)
+               .order("observed_at", desc=True).limit(1).execute())
+    except Exception as exc:
+        logger.error("Fingerprint fetch failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+    if not res.data:
+        raise HTTPException(status_code=404, detail="No observation for this store.")
+    return res.data[0]
+
+
+# ── Review — the labelling loop ──────────────────────────────────────────────
+
+@router.get("/review/queue")
+async def review_queue(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+    limit: int = 25,
+):
+    """Stores most worth adjudicating.
+
+    Prioritised by what the measurement actually needs: stores where detection
+    abstained (vendor scripts unattributable), then low-confidence signals, then
+    anything not yet labelled.
+    """
+    try:
+        obs = (supabase.table("store_observations")
+               .select("store_id,observed_at,signals,signal_detail,attributes,fetch_quality")
+               .order("observed_at", desc=True).limit(400).execute().data) or []
+        labelled = {row["store_id"] for row in
+                    ((supabase.table("signal_labels").select("store_id").execute().data) or [])}
+    except Exception as exc:
+        logger.error("Review queue failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    latest: dict[str, dict] = {}
+    for row in obs:
+        latest.setdefault(row["store_id"], row)
+
+    candidates = []
+    for store_id, row in latest.items():
+        if store_id in labelled:
+            continue
+        attributes = row.get("attributes") or {}
+        detail = row.get("signal_detail") or {}
+        confidences = [v.get("confidence", 1) for v in detail.values() if isinstance(v, dict)]
+        min_conf = min(confidences) if confidences else 1.0
+
+        if attributes.get("first_party_proxy_suspected"):
+            reason, priority = "detection abstained (vendor scripts unattributable)", 0
+        elif min_conf < 0.85:
+            reason, priority = f"low confidence ({min_conf:.2f})", 1
+        elif not detail:
+            reason, priority = "no signals detected", 2
         else:
-            supabase.table("admins").delete().eq("user_id", user_id).execute()
+            reason, priority = "unlabelled", 3
 
-        return {"message": "Role updated successfully"}
-    except Exception as e:
-        logger.error(f"Error updating role: {e}")
-        raise HTTPException(500, "Could not update user role.")
+        candidates.append({
+            "store_id": store_id,
+            "priority": priority,
+            "reason": reason,
+            "min_confidence": round(min_conf, 3),
+            "signals": row.get("signals") or [],
+            "observed_at": row.get("observed_at"),
+        })
 
-# --- Endpoints: Scraper ---
+    candidates.sort(key=lambda c: (c["priority"], c["min_confidence"]))
+    candidates = candidates[:limit]
+
+    if candidates:
+        try:
+            stores = (supabase.table("stores")
+                      .select("id,domain,url,name,country,niche,maturity_tier")
+                      .in_("id", [c["store_id"] for c in candidates]).execute().data) or []
+            by_id = {s["id"]: s for s in stores}
+            for c in candidates:
+                c["store"] = by_id.get(c["store_id"])
+        except Exception as exc:
+            logger.error("Review store attach failed: %s", exc)
+
+    return {"items": candidates, "unlabelled_total": len(latest) - len(labelled)}
+
+
+@router.post("/review/{store_id}")
+async def submit_label(
+    store_id: str,
+    payload: SignalLabelRequest,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Record a judgement. Re-labelling the same signal overwrites."""
+    if payload.verdict not in ("correct", "incorrect", "unclear"):
+        raise HTTPException(status_code=400, detail="verdict must be correct, incorrect or unclear.")
+    if SIGNAL_SLUGS and payload.signal_slug not in SIGNAL_SLUGS:
+        raise HTTPException(status_code=400, detail=f"unknown signal {payload.signal_slug!r}")
+
+    try:
+        supabase.table("signal_labels").upsert({
+            "store_id": store_id,
+            "signal_slug": payload.signal_slug,
+            "verdict": payload.verdict,
+            "note": payload.note,
+            "labelled_by": admin.get("id"),
+            "labelled_at": datetime.now(timezone.utc).isoformat(),
+        }, on_conflict="store_id,signal_slug").execute()
+    except Exception as exc:
+        logger.error("Label write failed for %s/%s: %s", store_id, payload.signal_slug, exc)
+        raise HTTPException(status_code=500, detail="Database error saving label.")
+
+    return {"message": "Recorded.", "store_id": store_id, "signal_slug": payload.signal_slug}
+
+
+@router.get("/review/accuracy")
+async def review_accuracy(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Per-signal precision from human labels.
+
+    Precision is the number that matters, not recall: missing a store costs
+    nothing, but a wrong claim is a wasted email and — because evidence ships
+    with every row — a visible error the buyer can catch.
+    """
+    try:
+        labels = (supabase.table("signal_labels")
+                  .select("signal_slug,verdict").execute().data) or []
+    except Exception as exc:
+        logger.error("Accuracy query failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    tally: dict[str, dict[str, int]] = {}
+    for row in labels:
+        bucket = tally.setdefault(row["signal_slug"], {"correct": 0, "incorrect": 0, "unclear": 0})
+        verdict = row.get("verdict")
+        if verdict in bucket:
+            bucket[verdict] += 1
+
+    out = []
+    for slug in (SIGNAL_SLUGS or sorted(tally)):
+        counts = tally.get(slug, {"correct": 0, "incorrect": 0, "unclear": 0})
+        decided = counts["correct"] + counts["incorrect"]
+        out.append({
+            "slug": slug,
+            "weight": SIGNAL_WEIGHTS.get(slug),
+            "labelled": decided + counts["unclear"],
+            "correct": counts["correct"],
+            "incorrect": counts["incorrect"],
+            "unclear": counts["unclear"],
+            "precision": round(counts["correct"] / decided, 3) if decided else None,
+            # Below this many judgements a precision figure is noise.
+            "sufficient_sample": decided >= 5,
+        })
+    return {"signals": out, "total_labels": len(labels)}
+
+
+# ── Sheets ───────────────────────────────────────────────────────────────────
+
+@router.post("/sheets/build")
+async def build_sheet(
+    query: SheetQuery,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Assemble a sheet from stores already held. No scraping, no API spend."""
+    rows = sheet_service.build_rows(supabase, query)
+    sheet = sheet_service.get_or_create_sheet(supabase, query, len(rows)) if query.persist else None
+
+    if sheet and rows:
+        try:
+            supabase.table("sheet_rows").upsert([{
+                "sheet_id": sheet["id"],
+                "store_id": r["store_id"],
+                "signals": r["signals"],
+                "evidence": r["evidence"],
+                "angle": r["angle"],
+            } for r in rows], on_conflict="sheet_id,store_id").execute()
+        except Exception as exc:
+            logger.error("Sheet row persist failed: %s", exc)
+
+    distinct_angles = len({r["angle"] for r in rows if r["angle"]})
+    return {
+        "sheet_id": (sheet or {}).get("id"),
+        "total": len(rows),
+        "items": rows[:100],
+        # The opener is the product; repeats make a sheet read mail-merged.
+        "distinct_angles": distinct_angles,
+        "min_score": query.min_score if query.min_score is not None else MIN_SIGNAL_SCORE,
+    }
+
+
+@router.get("/sheets")
+async def list_sheets(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        res = (supabase.table("sheets").select("*")
+               .order("last_built_at", desc=True).execute())
+        return res.data or []
+    except Exception as exc:
+        logger.error("Sheet list failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+
+@router.get("/sheets/{sheet_id}/rows")
+async def sheet_rows(
+    sheet_id: str,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        rows = (supabase.table("sheet_rows")
+                .select("store_id,signals,evidence,angle,created_at")
+                .eq("sheet_id", sheet_id).execute().data) or []
+        if not rows:
+            return {"items": []}
+        stores = (supabase.table("stores").select(STORE_LIST_FIELDS)
+                  .in_("id", [r["store_id"] for r in rows]).execute().data) or []
+    except Exception as exc:
+        logger.error("Sheet rows failed for %s: %s", sheet_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    by_id = {s["id"]: s for s in stores}
+    return {"items": [{**(by_id.get(r["store_id"]) or {}), **r} for r in rows]}
+
+
+@router.get("/sheets/{sheet_id}/export.csv")
+async def export_sheet(
+    sheet_id: str,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Admin-side export, no purchase required."""
+    from services.download_service import CSV_COLUMNS, STORE_FIELDS, _flatten_evidence
+
+    try:
+        rows = (supabase.table("sheet_rows").select("store_id,signals,evidence,angle")
+                .eq("sheet_id", sheet_id).execute().data) or []
+        stores = (supabase.table("stores").select(STORE_FIELDS)
+                  .in_("id", [r["store_id"] for r in rows]).execute().data) or [] if rows else []
+    except Exception as exc:
+        logger.error("Sheet export failed for %s: %s", sheet_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    by_id = {s["id"]: s for s in stores}
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(CSV_COLUMNS)
+    for row in rows:
+        store = by_id.get(row["store_id"]) or {}
+        signals = row.get("signals") or []
+        writer.writerow([
+            store.get("name") or store.get("domain") or "", store.get("url") or "",
+            store.get("country") or "", store.get("niche") or "",
+            store.get("maturity_tier") or "",
+            store.get("product_count") if store.get("product_count") is not None else "",
+            store.get("avg_price_usd") if store.get("avg_price_usd") is not None else "",
+            store.get("currency") or "", store.get("contact_email") or "",
+            store.get("contact_source") or "", " | ".join(signals), len(signals),
+            row.get("angle") or "", _flatten_evidence(row.get("evidence")),
+            store.get("last_checked_at") or "",
+        ])
+    stream.seek(0)
+    return StreamingResponse(
+        iter([stream.getvalue()]), media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="sheet-{sheet_id[:8]}.csv"'},
+    )
+
+
+# ── Changes ──────────────────────────────────────────────────────────────────
+
+@router.get("/changes")
+async def list_changes(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+    change_type: Optional[str] = None,
+    vendor: Optional[str] = None,
+    limit: int = 100,
+):
+    """Install/uninstall feed. An uninstall is a timed buying trigger."""
+    try:
+        q = supabase.table("store_changes").select("*").order("detected_at", desc=True)
+        if change_type:
+            q = q.eq("change_type", change_type)
+        if vendor:
+            q = q.eq("vendor", vendor)
+        changes = q.limit(min(limit, 500)).execute().data or []
+        stores = (supabase.table("stores").select("id,domain,name,country,niche,contact_email")
+                  .in_("id", [c["store_id"] for c in changes]).execute().data) or [] if changes else []
+    except Exception as exc:
+        logger.error("Change feed failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    by_id = {s["id"]: s for s in stores}
+    for change in changes:
+        change["store"] = by_id.get(change["store_id"])
+    return {"items": changes}
+
+
+# ── Signals ──────────────────────────────────────────────────────────────────
+
+@router.get("/signals")
+async def list_signals(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """The 8 base signals, with how often each fires across the population.
+
+    Frequency is the number that matters: a signal present on most of the market
+    describes the market, not the store.
+    """
+    try:
+        signals = supabase.table("signals").select("*").order("slug").execute().data or []
+        obs = (supabase.table("store_observations")
+               .select("store_id,signals,observed_at")
+               .order("observed_at", desc=True).execute().data) or []
+    except Exception as exc:
+        logger.error("Signal list failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    latest: dict[str, list[str]] = {}
+    for row in obs:
+        latest.setdefault(row["store_id"], row.get("signals") or [])
+
+    population = len(latest)
+    frequency: dict[str, int] = {}
+    for slugs in latest.values():
+        for slug in slugs:
+            frequency[slug] = frequency.get(slug, 0) + 1
+
+    for signal in signals:
+        count = frequency.get(signal["slug"], 0)
+        signal["fires_on"] = count
+        signal["fires_pct"] = round(100 * count / population, 1) if population else 0
+        signal["weight"] = SIGNAL_WEIGHTS.get(signal["slug"])
+
+    return {"signals": signals, "population": population, "min_score": MIN_SIGNAL_SCORE}
+
+
+@router.patch("/signals/{signal_id}")
+async def toggle_signal(
+    signal_id: str,
+    payload: SignalToggle,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        res = (supabase.table("signals").update({"is_active": payload.is_active})
+               .eq("id", signal_id).execute())
+    except Exception as exc:
+        logger.error("Signal toggle failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Signal not found.")
+    return res.data[0]
+
+
+# ── Scraper control ──────────────────────────────────────────────────────────
 
 @router.get("/scraper/quota")
 async def get_scraper_quota(
     admin: dict = Depends(get_current_admin),
-    supabase: Client = Depends(get_supabase)
+    supabase: Client = Depends(get_supabase),
 ):
+    """SerpAPI spend for the current month, from the ledger the scraper writes."""
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
     try:
-        res = supabase.table("api_quotas").select("*").eq("service", "serpapi").order("month_year", desc=True).execute()
-        if not res.data:
-            # Seed default values: 250 limit, 2 consumed
-            current_month = datetime.now().strftime("%Y-%m")
-            insert_res = supabase.table("api_quotas").insert({
-                "service": "serpapi",
-                "month_year": current_month,
-                "requests_used": 2,
-                "monthly_limit": 250
-            }).execute()
-            quota = insert_res.data[0]
-        else:
-            quota = res.data[0]
-        
-        return {
-            "limit": int(quota.get("monthly_limit") or 250),
-            "consumed": int(quota.get("requests_used") or 0)
-        }
-    except Exception as e:
-        logger.error(f"Error getting scraper quota: {e}")
-        return {"limit": 250, "consumed": 2}
+        res = (supabase.table("api_quota").select("used")
+               .eq("service", "serpapi").eq("month", month).execute())
+        used = (res.data or [{}])[0].get("used", 0) if res.data else 0
+    except Exception as exc:
+        logger.error("Quota read failed: %s", exc)
+        used = 0
+    return {"limit": 250, "consumed": used, "month": month}
 
-active_tasks = {}
 
 @router.post("/scraper/run")
 async def run_scraper(
-    req: ScraperRequest,
+    req: ScraperRunRequest,
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
 ):
-    """Triggers the scraper process and returns a task ID to poll for logs."""
+    """Start a scrape and return a task id to poll for logs.
+
+    Every flag here changed in the v2 rebuild — `--signal`/`--all-signals` are
+    gone in favour of `--signals`, and qualification flags were added. A wrong
+    argument exits into the log file rather than raising, so this used to return
+    200 while nothing ran.
+    """
     task_id = str(uuid.uuid4())
-    log_file_path = os.path.join(LOG_DIR, f"{task_id}.log")
-    
-    scraper_script = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "scraper", "scraper.py")
-    
-    # We will build the command
-    cmd = [
-        r"D:\Product\scraper\venv\Scripts\python.exe",
-        scraper_script,
-        "--niche", req.niche,
-        "--country", req.country,
-        "--limit", str(req.limit)
-    ]
-    if req.all_signals:
-        cmd.append("--all-signals")
-    elif req.signal:
-        cmd.extend(["--signal", req.signal])
-    else:
-        raise HTTPException(status_code=400, detail="signal is required when all_signals is false")
-        
-    if req.concurrency:
-        cmd.extend(["--concurrency", str(req.concurrency)])
-    if req.retry_attempts:
-        cmd.extend(["--retry-attempts", str(req.retry_attempts)])
-    
+    log_path = os.path.join(LOG_DIR, f"{task_id}.log")
+    script = os.path.join(SCRAPER_DIR, "scraper.py")
+
+    cmd = [_scraper_python(), script, "--limit", str(req.limit),
+           "--concurrency", str(req.concurrency)]
+
+    if req.urls_file:
+        cmd += ["--urls-file", req.urls_file]
+    if req.niche:
+        cmd += ["--niche", req.niche]
+    if req.country:
+        cmd += ["--country", req.country]
+    elif not req.urls_file:
+        raise HTTPException(status_code=400, detail="country is required unless urls_file is given.")
+
+    cmd += ["--signals", ",".join(req.signals) if req.signals else "all"]
+    if req.min_score is not None:
+        cmd += ["--min-score", str(req.min_score)]
+    if req.min_maturity:
+        cmd += ["--min-maturity", req.min_maturity]
+    if req.require_contact:
+        cmd.append("--require-contact")
+    if req.dry_run:
+        cmd.append("--dry-run")
+
     try:
-        # Start process and redirect stdout and stderr to the log file
-        with open(log_file_path, "w") as log_file:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                cwd=os.path.dirname(scraper_script) # run in scraper directory
-            )
-        
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT,
+                                       cwd=SCRAPER_DIR)
         active_tasks[task_id] = process
+    except Exception as exc:
+        logger.error("Scraper start failed: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=f"Failed to start scraper: {exc}")
 
-        # Insert run record in Supabase
-        try:
-            supabase.table("scraper_runs").insert({
-                "task_id": task_id,
-                "niche": req.niche,
-                "country": req.country,
-                "limit_count": req.limit,
-                "status": "running",
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            }).execute()
-        except Exception as db_err:
-            logger.error(f"Failed to insert scraper_runs record: {db_err}")
-        
-        return {
-            "message": "Scraper started successfully",
-            "task_id": task_id
-        }
-    except Exception as e:
-        logger.error(f"Failed to start scraper: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to start scraper: {str(e)}"
-        )
-
-
-@router.post("/scraper/refresh-stale")
-async def refresh_stale_stores(
-    req: RefreshStaleRequest,
-    admin: dict = Depends(get_current_admin),
-    supabase: Client = Depends(get_supabase),
-):
-    """Triggers the scraper process in refresh stale mode."""
-    task_id = str(uuid.uuid4())
-    log_file_path = os.path.join(LOG_DIR, f"{task_id}.log")
-    
-    scraper_script = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "scraper", "scraper.py")
-    
-    cmd = [
-        r"D:\Product\scraper\venv\Scripts\python.exe",
-        scraper_script,
-        "--refresh-stale",
-        "--all-signals",
-        "--freshness-threshold", str(req.freshness_threshold),
-        "--concurrency", str(req.concurrency),
-        "--retry-attempts", str(req.retry_attempts)
-    ]
-    
     try:
-        with open(log_file_path, "w") as log_file:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                cwd=os.path.dirname(scraper_script)
-            )
-        active_tasks[task_id] = process
+        supabase.table("scraper_runs").insert({
+            "task_id": task_id,
+            "niche": req.niche or "all",
+            "country": req.country or "all",
+            "limit_count": req.limit,
+            "status": "running",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }).execute()
+    except Exception as exc:
+        logger.error("scraper_runs insert failed: %s", exc)
 
-        # Insert run record in Supabase
-        try:
-            supabase.table("scraper_runs").insert({
-                "task_id": task_id,
-                "niche": "Stale Refresh",
-                "country": "All",
-                "limit_count": None,
-                "status": "running",
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            }).execute()
-        except Exception as db_err:
-            logger.error(f"Failed to insert scraper_runs record: {db_err}")
-
-        return {
-            "message": "Stale stores refresh started successfully",
-            "task_id": task_id
-        }
-    except Exception as e:
-        logger.error(f"Failed to start stale stores refresh: {e}")
-        raise HTTPException(500, detail=str(e))
+    return {"message": "Scraper started.", "task_id": task_id, "command": " ".join(cmd[1:])}
 
 
-@router.post("/scraper/retry")
-async def retry_store(
-    req: RetryStoreRequest,
-    admin: dict = Depends(get_current_admin),
-    supabase: Client = Depends(get_supabase),
-):
-    """Triggers the scraper for a single store URL."""
-    task_id = str(uuid.uuid4())
-    log_file_path = os.path.join(LOG_DIR, f"{task_id}.log")
-    
-    scraper_script = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "scraper", "scraper.py")
-    
-    cmd = [
-        r"D:\Product\scraper\venv\Scripts\python.exe",
-        scraper_script,
-        "--url", req.url,
-        "--niche", req.niche or "Unknown",
-        "--country", req.country or "Unknown",
-        "--all-signals"
-    ]
-    
-    try:
-        with open(log_file_path, "w") as log_file:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                cwd=os.path.dirname(scraper_script)
-            )
-        active_tasks[task_id] = process
-
-        # Insert run record in Supabase
-        try:
-            supabase.table("scraper_runs").insert({
-                "task_id": task_id,
-                "niche": req.niche or "Unknown",
-                "country": req.country or "Unknown",
-                "limit_count": 1,
-                "status": "running",
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            }).execute()
-        except Exception as db_err:
-            logger.error(f"Failed to insert scraper_runs record: {db_err}")
-
-        return {
-            "message": "Retry job started successfully",
-            "task_id": task_id
-        }
-    except Exception as e:
-        logger.error(f"Failed to retry store: {e}")
-        raise HTTPException(500, detail=str(e))
+# Matches the v2 progress line:
+#   [PROGRESS] discovered=40 scraped=34 skipped=0 failed=6 quality_gated=0
+#   signals=132 sheet_rows=18 contacts=7 db_failures=8
+_PROGRESS_RE = re.compile(
+    r"\[PROGRESS\]\s+discovered=(\d+)\s+scraped=(\d+)\s+skipped=(\d+)\s+failed=(\d+)"
+    r"\s+quality_gated=(\d+)\s+signals=(\d+)\s+sheet_rows=(\d+)\s+contacts=(\d+)"
+    r"\s+db_failures=(\d+)"
+)
+_PROGRESS_FIELDS = ("discovered", "scraped", "skipped", "failed", "quality_gated",
+                    "signals", "sheet_rows", "contacts", "db_failures")
 
 
 @router.get("/scraper/logs/{task_id}")
 async def get_scraper_logs(
     task_id: str,
-    limit: int = 200,  # last N lines
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
+    offset: int = 0,
 ):
-    import re
-    log_file_path = os.path.join(LOG_DIR, f"{task_id}.log")
+    log_path = os.path.join(LOG_DIR, f"{task_id}.log")
+    if not os.path.exists(log_path):
+        raise HTTPException(status_code=404, detail="No logs for this task.")
 
-    if not os.path.exists(log_file_path):
-        return {
-            "status": "starting",
-            "logs": [],
-            "summary": {}
-        }
+    with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
 
-    try:
-        # --- Read all lines for analysis and last N for client ---
+    progress = {field: 0 for field in _PROGRESS_FIELDS}
+    for line in reversed(lines):
+        match = _PROGRESS_RE.search(line)
+        if match:
+            progress = {f: int(v) for f, v in zip(_PROGRESS_FIELDS, match.groups())}
+            break
+
+    process = active_tasks.get(task_id)
+    running = process is not None and process.poll() is None
+    if process is not None and not running:
+        exit_code = process.returncode
+        active_tasks.pop(task_id, None)
         try:
-            with open(log_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                all_lines = f.readlines()
-            lines = all_lines[-limit:]
-        except Exception:
-            all_lines = ["Log file is being written..."]
-            lines = all_lines
+            supabase.table("scraper_runs").update({
+                "status": "completed" if exit_code == 0 else "failed",
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "discovered_urls": progress["discovered"],
+                "scraped_stores": progress["scraped"],
+                "skipped_stores": progress["skipped"],
+                "failed_stores": progress["failed"],
+                "signals_count": progress["signals"],
+                "leads_count": progress["sheet_rows"],
+                "db_failures": progress["db_failures"],
+            }).eq("task_id", task_id).execute()
+        except Exception as exc:
+            logger.error("scraper_runs update failed: %s", exc)
 
-        # --- Process status ---
-        db_status = None
-        started_at_str = None
-        completed_at_str = None
-        try:
-            run_record = supabase.table("scraper_runs").select("*").eq("task_id", task_id).execute()
-            if run_record.data:
-                db_status = run_record.data[0].get("status")
-                started_at_str = run_record.data[0].get("started_at")
-                completed_at_str = run_record.data[0].get("completed_at")
-        except Exception as e:
-            logger.error(f"Failed to fetch scraper_runs record: {e}")
-
-        process = active_tasks.get(task_id)
-        if not process:
-            status = db_status or "unknown_or_completed"
-        else:
-            retcode = process.poll()
-            if retcode is None:
-                status = "running"
-            else:
-                if db_status == "aborted":
-                    status = "aborted"
-                else:
-                    status = "completed" if retcode == 0 else "failed"
-
-        # --- TELEMETRY & STAGE EXTRACTION ---
-        summary = {
-            "total_lines": len(all_lines),
-            "errors": 0,
-            "http_400": 0,
-            "http_500": 0,
-            "http_202": 0,
-            "discovered_urls": 0,
-            "validation_domains": 0,
-            "shopify_stores": 0,
-            "scraped_stores": 0,
-            "skipped_stores": 0,
-            "failed_stores": 0,
-            "signals_count": 0,
-            "leads_count": 0,
-            "db_failures": 0,
-            "stage": "Idle",
-            "current_store": "None",
-            "duration_seconds": 0,
-        }
-
-        # Keep running counters
-        discovered_urls = 0
-        scraped_stores = 0
-        skipped_stores = 0
-        failed_stores = 0
-        signals_count = 0
-        leads_count = 0
-        db_failures = 0
-        current_store = ""
-
-        # Analyze stage line-by-line
-        all_stages = []
-        current_log_stage = "Idle"
-        for line in all_lines:
-            l = line.lower()
-            if "=== phase 1:" in l:
-                current_log_stage = "Discovery"
-            elif "=== phase 2:" in l:
-                current_log_stage = "Store Scraping"
-            elif "=== done" in l:
-                current_log_stage = "Completed"
-            all_stages.append(current_log_stage)
-
-            # Look for [PROGRESS] line
-            m = re.search(r"\[PROGRESS\] Discovered:\s*(\d+)\s*\|\s*Scraped:\s*(\d+)\s*\|\s*Skipped:\s*(\d+)\s*\|\s*Failed:\s*(\d+)\s*\|\s*Signals:\s*(\d+)\s*\|\s*Leads:\s*(\d+)\s*\|\s*DB Failures:\s*(\d+)", line)
-            if m:
-                discovered_urls = int(m.group(1))
-                scraped_stores = int(m.group(2))
-                skipped_stores = int(m.group(3))
-                failed_stores = int(m.group(4))
-                signals_count = int(m.group(5))
-                leads_count = int(m.group(6))
-                db_failures = int(m.group(7))
-
-            # Detect current active store
-            if "match:" in l or "skipping non-shopify" in l or "fetch failed" in l or "processing" in l:
-                words = line.split()
-                for w in words:
-                    if "http" in w or ".com" in w or w.count(".") >= 1:
-                        cleaned = w.strip("():,[]→\"'")
-                        if "." in cleaned and len(cleaned) > 3:
-                            current_store = cleaned
-                            break
-
-            if "error" in l:
-                summary["errors"] += 1
-            if "400 bad request" in l:
-                summary["http_400"] += 1
-            if "500" in l:
-                summary["http_500"] += 1
-            if "202 accepted" in l:
-                summary["http_202"] += 1
-
-        summary["discovered_urls"] = discovered_urls
-        summary["validation_domains"] = discovered_urls  # all discovered are validated
-        summary["shopify_stores"] = scraped_stores  # scraped shopify stores
-        summary["scraped_stores"] = scraped_stores
-        summary["skipped_stores"] = skipped_stores
-        summary["failed_stores"] = failed_stores
-        summary["signals_count"] = signals_count
-        summary["leads_count"] = leads_count
-        summary["db_failures"] = db_failures
-        summary["stage"] = current_log_stage
-        summary["current_store"] = current_store or "None"
-
-        # Calculate duration
-        duration_str = None
-        if started_at_str:
-            try:
-                started_dt = datetime.fromisoformat(started_at_str.replace("Z", "+00:00"))
-                if completed_at_str:
-                    completed_dt = datetime.fromisoformat(completed_at_str.replace("Z", "+00:00"))
-                    diff = completed_dt - started_dt
-                else:
-                    now_dt = datetime.now(timezone.utc)
-                    diff = now_dt - started_dt
-                
-                tot_sec = int(diff.total_seconds())
-                minutes, seconds = divmod(tot_sec, 60)
-                duration_str = f"{minutes}m {seconds}s" if minutes > 0 else f"{seconds}s"
-                summary["duration_seconds"] = tot_sec
-            except Exception as ex:
-                logger.warning("Error calculating duration: %s", ex)
-
-        # Update database record
-        update_payload = {
-            "status": status,
-            "discovered_urls": discovered_urls,
-            "scraped_stores": scraped_stores,
-            "skipped_stores": skipped_stores,
-            "failed_stores": failed_stores,
-            "signals_count": signals_count,
-            "leads_count": leads_count,
-            "db_failures": db_failures,
-        }
-        if duration_str:
-            update_payload["duration"] = duration_str
-        
-        if status in ["completed", "failed", "aborted"] and not completed_at_str:
-            update_payload["completed_at"] = datetime.now(timezone.utc).isoformat()
-
-        try:
-            supabase.table("scraper_runs").update(update_payload).eq("task_id", task_id).execute()
-        except Exception as e:
-            logger.error(f"Failed to update scraper_runs: {e}")
-
-        # --- categorize logs (useful for frontend tabs) ---
-        categorized_logs = {
-            "errors": [],
-            "http": [],
-            "discovery": [],
-            "scraper": [],
-        }
-
-        line_stages = all_stages[-limit:] if all_lines else []
-        for line, stage_for_line in zip(lines, line_stages):
-            l = line.lower()
-            if "error" in l or "fail" in l:
-                categorized_logs["errors"].append(line)
-            elif "http request" in l or "http " in l or "fetch" in l:
-                categorized_logs["http"].append(line)
-            elif stage_for_line == "Discovery":
-                categorized_logs["discovery"].append(line)
-            elif "discovery" in l or "search" in l or "serpapi" in l:
-                categorized_logs["discovery"].append(line)
-            else:
-                categorized_logs["scraper"].append(line)
-
-        return {
-            "status": status,
-            "logs": lines,
-            "summary": summary,
-            "categorized_logs": categorized_logs,
-        }
-
-    except Exception as e:
-        logger.error(f"Error reading logs: {e}")
-        return {
-            "status": "error",
-            "logs": ["Error reading logs"],
-            "summary": {}
-        }
+    return {
+        "task_id": task_id,
+        "running": running,
+        "progress": progress,
+        "lines": [line.rstrip("\n") for line in lines[offset:]],
+        "next_offset": len(lines),
+    }
 
 
 @router.post("/scraper/abort/{task_id}")
@@ -548,492 +787,276 @@ async def abort_scraper(
     supabase: Client = Depends(get_supabase),
 ):
     process = active_tasks.get(task_id)
-    if not process:
-        raise HTTPException(status_code=404, detail="Scraper task not found")
-
-    retcode = process.poll()
-    if retcode is not None:
-        return {"message": "Task already completed", "status": "completed"}
-
+    if process is None or process.poll() is not None:
+        raise HTTPException(status_code=404, detail="No running task with that id.")
+    process.terminate()
+    active_tasks.pop(task_id, None)
     try:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            
-        # Update database record
-        try:
-            supabase.table("scraper_runs").update({
-                "status": "aborted",
-                "completed_at": datetime.now(timezone.utc).isoformat()
-            }).eq("task_id", task_id).execute()
-        except Exception as db_err:
-            logger.error(f"Failed to mark scraper run as aborted in DB: {db_err}")
-            
-        return {"message": "Scraper aborted", "status": "aborted"}
-    except Exception as e:
-        logger.error("Failed to abort scraper task %s: %s", task_id, e)
-        raise HTTPException(status_code=500, detail="Failed to abort scraper task")
+        supabase.table("scraper_runs").update({
+            "status": "aborted",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("task_id", task_id).execute()
+    except Exception as exc:
+        logger.error("Abort update failed: %s", exc)
+    return {"message": "Aborted.", "task_id": task_id}
 
 
 @router.get("/scraper/history")
-async def get_scraper_history(
+async def scraper_history(
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
+    limit: int = 25,
 ):
     try:
-        # Clean up runs older than 30 days
-        thirty_days_ago = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
-        try:
-            supabase.table("scraper_runs").delete().lt("started_at", thirty_days_ago).execute()
-        except Exception as e:
-            logger.error(f"Failed to auto-cleanup old scraper runs: {e}")
-
-        # Fetch runs sorted by started_at desc
-        res = supabase.table("scraper_runs").select("*").order("started_at", desc=True).execute()
+        res = (supabase.table("scraper_runs").select("*")
+               .order("started_at", desc=True).limit(limit).execute())
         return res.data or []
-    except Exception as e:
-        logger.error(f"Error fetching scraper history: {e}")
-        raise HTTPException(status_code=500, detail="Could not fetch scraper history.")
-
-# --- Endpoints: Signals ---
-from models.admin import SignalCreate, SignalUpdate, LeadStatusUpdate, BulkLeadAction
-
-@router.get("/signals")
-async def list_signals(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    res = supabase.table("signals").select("*").order("created_at", desc=True).execute()
-    return res.data
-
-@router.post("/signals")
-async def create_signal(payload: SignalCreate, admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    data = payload.model_dump(exclude_unset=True)
-    if "active" in data and "is_active" not in data:
-        data["is_active"] = data.pop("active")
-    if "slug" not in data or not data.get("slug"):
-        data["slug"] = (data.get("name") or "").strip().lower().replace(" ", "_")
-    if "type" not in data or not data.get("type"):
-        data["type"] = "base"
-    if "is_active" not in data:
-        data["is_active"] = True
-    res = supabase.table("signals").insert(data).execute()
-    return res.data[0] if res.data else None
-
-@router.put("/signals/{signal_id}")
-async def update_signal(signal_id: str, payload: SignalUpdate, admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    data = payload.model_dump(exclude_unset=True)
-    if "active" in data and "is_active" not in data:
-        data["is_active"] = data.pop("active")
-    res = supabase.table("signals").update(data).eq("id", signal_id).execute()
-    return res.data[0] if res.data else None
+    except Exception as exc:
+        logger.error("Scraper history failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
 
 
-@router.post("/signals/recalculate")
-async def recalculate_signals(admin: dict = Depends(get_current_admin)):
-    """Triggers the signals recalculation subprocess."""
-    recalc_script = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "scraper", "recalculate.py")
-    cmd = [
-        r"D:\Product\scraper\venv\Scripts\python.exe",
-        recalc_script
-    ]
-    try:
-        subprocess.Popen(
-            cmd,
-            cwd=os.path.dirname(recalc_script)
-        )
-        return {"message": "Signals recalculation started in the background."}
-    except Exception as e:
-        logger.error(f"Failed to start recalculation subprocess: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to start recalculation: {str(e)}")
-
-# --- Endpoints: Leads ---
-@router.get("/leads")
-async def list_leads(
-    country: str = "",
-    signal: str = "",
-    verified: str = "",
+@router.get("/scraper/detector-status")
+async def detector_status(
     admin: dict = Depends(get_current_admin),
     supabase: Client = Depends(get_supabase),
 ):
-    # Base fetch then apply join-safe filters in Python for compatibility with current schema.
-    res = (
-        supabase.table("leads")
-        .select("*, stores!fk_leads_store(*), signals(*)")
-        .order("created_at", desc=True)
-        .limit(1000)
-        .execute()
-    )
-    rows = res.data or []
+    """How many stores were last scored by an older detector.
 
-    country_filter = country.strip().lower()
-    signal_filter = signal.strip().lower()
-    verified_filter = verified.strip().lower()
+    This is the number that says whether a rescore is worth running. Only the
+    *latest* observation per store counts — `store_observations` is append-only,
+    so older rows are expected to carry older versions and are not stale.
+    """
+    try:
+        obs = (supabase.table("store_observations")
+               .select("store_id,detector_version,observed_at")
+               .order("observed_at", desc=True).execute().data) or []
+    except Exception as exc:
+        logger.error("Detector status failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
 
-    def _country_ok(row: dict) -> bool:
-        if not country_filter:
-            return True
-        return ((row.get("stores") or {}).get("country") or "").strip().lower() == country_filter
+    latest: dict[str, Optional[str]] = {}
+    for row in obs:
+        latest.setdefault(row["store_id"], row.get("detector_version"))
 
-    def _signal_ok(row: dict) -> bool:
-        if not signal_filter:
-            return True
-        signal_name = ((row.get("signals") or {}).get("name") or row.get("signal") or "").strip().lower()
-        return signal_name == signal_filter
-
-    def _verified_ok(row: dict) -> bool:
-        if not verified_filter or verified_filter == "all":
-            return True
-        status_value = (row.get("status") or "").strip().lower()
-        if verified_filter == "unverified":
-            return status_value in ("", "unchecked", "unknown", "pending")
-        return status_value == verified_filter
-
-    filtered = [r for r in rows if _country_ok(r) and _signal_ok(r) and _verified_ok(r)]
-    return filtered[:500]
-
-@router.post("/leads/{lead_id}/status")
-async def update_lead_status(lead_id: str, payload: LeadStatusUpdate, admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    res = supabase.table("leads").update({"status": payload.status}).eq("id", lead_id).execute()
-    return res.data[0] if res.data else None
-
-@router.post("/leads/bulk-action")
-async def bulk_action_leads(payload: BulkLeadAction, admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    if payload.action == "delete":
-        res = supabase.table("leads").delete().in_("id", payload.lead_ids).execute()
-    else:
-        res = supabase.table("leads").update({"status": payload.action}).in_("id", payload.lead_ids).execute()
-    return {"message": "Bulk action completed"}
-
-# --- Endpoints: Dataset Builder ---
-@router.get("/dataset/preview")
-async def dataset_preview(
-    niche: str = "",
-    country: str = "",
-    signal: str = "",
-    limit: int = 50,
-    admin: dict = Depends(get_current_admin),
-    supabase: Client = Depends(get_supabase)
-):
-    query = supabase.table("leads") \
-        .select("*, stores!fk_leads_store!inner(*), signals!inner(*)") \
-        .eq("status", "valid")
-
-    if niche:
-        query = query.eq("stores.niche", niche)
-
-    if country:
-        query = query.eq("stores.country", country)
-
-    if signal:
-        signal_id = await get_signal_id(signal, supabase)
-        query = query.eq("signal_id", signal_id)
-
-    res = query.limit(limit).execute()
-
+    stale = sum(1 for version in latest.values() if version != DETECTOR_VERSION)
     return {
-        "items": res.data[:10],
-        "total_available": len(res.data),
-        "limit_applied": limit
+        "detector_version": DETECTOR_VERSION,
+        "scored_stores": len(latest),
+        "stale_version_stores": stale,
     }
 
-@router.get("/dataset/export")
-async def dataset_export(
-    niche: str = "",
-    country: str = "",
-    signal: str = "",
-    limit: int = 50,
+
+@router.post("/scraper/rescore")
+async def run_rescore(
+    req: RescoreRequest,
     admin: dict = Depends(get_current_admin),
-    supabase: Client = Depends(get_supabase)
+    supabase: Client = Depends(get_supabase),
 ):
-    from fastapi.responses import StreamingResponse
-    import io
-    import csv
+    """Re-run detectors over stored fingerprints. **Costs zero SerpAPI credits.**
 
-    query = supabase.table("leads") \
-        .select("*, stores!fk_leads_store!inner(*), signals!inner(*)") \
-        .eq("status", "valid")
+    `rescore.py` requires exactly one of `--dry-run` / `--apply`; passing neither
+    exits into the log file rather than raising.
+    """
+    task_id = str(uuid.uuid4())
+    log_path = os.path.join(LOG_DIR, f"{task_id}.log")
 
-    if niche:
-        query = query.eq("stores.niche", niche)
+    cmd = [_scraper_python(), os.path.join(SCRAPER_DIR, "rescore.py"),
+           "--dry-run" if req.dry_run else "--apply"]
+    if req.only_stale_version:
+        cmd.append("--only-stale-version")
 
-    if country:
-        query = query.eq("stores.country", country)
-
-    if signal:
-        signal_id = await get_signal_id(signal, supabase)
-        query = query.eq("signal_id", signal_id)
-
-    res = query.limit(limit).execute()
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-
-    writer.writerow(["Store Name", "URL", "Niche", "Country", "Signal"])
-
-    seen_urls = set()
-
-    for l in res.data:
-        store = l.get("stores", {})
-        sig = l.get("signals", {})
-
-        url = store.get("url", "")
-
-        if url and url not in seen_urls:
-            writer.writerow([
-                store.get("name", ""),
-                url,
-                store.get("niche", ""),
-                store.get("country", ""),
-                sig.get("name", "")
-            ])
-            seen_urls.add(url)
-
-    output.seek(0)
-
-    return StreamingResponse(
-        iter([output.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=dataset_export.csv"}
-    )
-
-# --- Endpoints: Orders ---
-@router.get("/orders")
-async def list_orders(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
     try:
-        res = (
-            supabase.table("purchases")
-            .select(
-                "id, user_id, dataset_id, payment_method, status, created_at, "
-                "datasets(total_leads, price_usd, price_inr, niche, country, signal_id)"
-            )
-            .order("created_at", desc=True)
-            .execute()
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            active_tasks[task_id] = subprocess.Popen(
+                cmd, stdout=log_file, stderr=subprocess.STDOUT, cwd=SCRAPER_DIR)
+    except Exception as exc:
+        logger.error("Rescore start failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Failed to start rescore: {exc}")
+
+    return {
+        "task_id": task_id,
+        "dry_run": req.dry_run,
+        "serpapi_credits": 0,
+        "message": "Re-scoring stored fingerprints."
+                   + ("" if req.dry_run else " Observations will be appended."),
+    }
+
+
+# ── Orders ───────────────────────────────────────────────────────────────────
+
+@router.get("/orders")
+async def list_orders(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        res = (supabase.table("purchases")
+               .select("id,user_id,sheet_id,payment_id,payment_method,status,created_at,"
+                       "sheets(niche,country,signal_slugs,total_rows,price_inr,price_usd)")
+               .order("created_at", desc=True).execute())
+    except Exception as exc:
+        logger.error("Orders query failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    orders, revenue_usd, revenue_inr = [], 0.0, 0.0
+    for row in res.data or []:
+        sheet = row.get("sheets") or {}
+        if row.get("status") == "completed":
+            revenue_usd += float(sheet.get("price_usd") or 0)
+            revenue_inr += float(sheet.get("price_inr") or 0)
+        orders.append({**row, "sheet": sheet})
+
+    return {
+        "items": orders,
+        "revenue_usd": round(revenue_usd, 2),
+        "revenue_inr": round(revenue_inr, 2),
+    }
+
+
+# ── Users ────────────────────────────────────────────────────────────────────
+
+@router.get("/users")
+async def list_users(
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        profiles = supabase.table("profiles").select("*").execute().data or []
+        admin_ids = {row["user_id"] for row in
+                     ((supabase.table("admins").select("user_id").execute().data) or [])}
+    except Exception as exc:
+        logger.error("User list failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+
+    for profile in profiles:
+        profile["is_admin"] = profile.get("id") in admin_ids or profile.get("user_id") in admin_ids
+    return profiles
+
+
+@router.patch("/users/{user_id}/role")
+async def update_user_role(
+    user_id: str,
+    payload: UserRoleUpdate,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    try:
+        if payload.is_admin:
+            supabase.table("admins").upsert({"user_id": user_id}, on_conflict="user_id").execute()
+        else:
+            supabase.table("admins").delete().eq("user_id", user_id).execute()
+    except Exception as exc:
+        logger.error("Role update failed for %s: %s", user_id, exc)
+        raise HTTPException(status_code=500, detail="Database error.")
+    return {"user_id": user_id, "is_admin": payload.is_admin}
+
+
+# ── Refresh ──────────────────────────────────────────────────────────────────
+# Two steps on purpose: preview what is stale, then run against that exact list.
+# Re-querying at launch would let the set drift between what an admin reviewed
+# and what actually ran.
+
+
+class RefreshRunRequest(BaseModel):
+    store_ids: list[str]
+    concurrency: int = 3
+
+
+@router.get("/refresh/preview")
+async def refresh_preview(
+    threshold_days: Optional[int] = Query(None, ge=1, le=365),
+    limit: int = Query(REFRESH_BATCH_CAP, ge=1, le=2000),
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Stores due a re-crawl. Pure query — **costs zero SerpAPI credits**.
+
+    Refresh is the only thing that produces a second observation of a store,
+    which is what change detection needs to emit an install or uninstall event.
+    """
+    days = threshold_days if threshold_days is not None else STALE_DAYS
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    try:
+        res = (supabase.table("stores")
+               .select("id,domain,url,country,niche,maturity_tier,last_checked_at,contact_email")
+               .or_(f"last_checked_at.is.null,last_checked_at.lt.{cutoff.isoformat()}")
+               .not_.in_("status", ["dead", "not_shopify"])
+               .in_("country", SELLABLE_COUNTRIES)
+               .order("last_checked_at", desc=False)
+               .limit(limit).execute())
+    except Exception as exc:
+        logger.error("Refresh preview failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Could not load stale stores: {exc}")
+
+    items = []
+    now = datetime.now(timezone.utc)
+    for row in res.data or []:
+        checked = row.get("last_checked_at")
+        age = None
+        if checked:
+            try:
+                age = (now - datetime.fromisoformat(checked.replace("Z", "+00:00"))).days
+            except ValueError:
+                age = None
+        items.append({**row, "days_stale": age})
+
+    return {
+        "threshold_days": days,
+        "total": len(items),
+        "batch_cap": REFRESH_BATCH_CAP,
+        # ~20s per store at concurrency 3: homepage, products.json, sitemap, subpages.
+        "estimated_minutes": round(len(items) * 20 / 60 / 3, 1),
+        "serpapi_credits": 0,
+        "items": items,
+    }
+
+
+@router.post("/refresh/run")
+async def refresh_run(
+    req: RefreshRunRequest,
+    admin: dict = Depends(get_current_admin),
+    supabase: Client = Depends(get_supabase),
+):
+    """Re-crawl an explicit set of stores. No discovery, so no credits."""
+    if not req.store_ids:
+        raise HTTPException(status_code=400, detail="store_ids is required.")
+    if len(req.store_ids) > REFRESH_BATCH_CAP:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{len(req.store_ids)} stores exceeds the batch cap of "
+                   f"{REFRESH_BATCH_CAP}. Refresh in batches — ordering by "
+                   f"last_checked_at means the next run resumes where this one stops.",
         )
 
-        signal_ids = {
-            d.get("signal_id")
-            for d in ((p.get("datasets") or {}) for p in (res.data or []))
-            if d.get("signal_id")
-        }
-        signal_map = {}
-        if signal_ids:
-            sig_res = (
-                supabase.table("signals")
-                .select("id, name")
-                .in_("id", list(signal_ids))
-                .execute()
-            )
-            signal_map = {row["id"]: row.get("name", "") for row in (sig_res.data or [])}
+    try:
+        res = (supabase.table("stores").select("url")
+               .in_("id", req.store_ids).execute())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not resolve stores: {exc}")
 
-        orders = []
-        for row in res.data or []:
-            ds = row.get("datasets") or {}
-            orders.append(
-                {
-                    "id": row.get("id"),
-                    "user_id": row.get("user_id"),
-                    "dataset_id": row.get("dataset_id"),
-                    "payment_method": row.get("payment_method"),
-                    "status": row.get("status"),
-                    "created_at": row.get("created_at"),
-                    "total_leads": ds.get("total_leads"),
-                    "price_usd": ds.get("price_usd"),
-                    "price_inr": ds.get("price_inr"),
-                    "niche": ds.get("niche"),
-                    "country": ds.get("country"),
-                    "signal": signal_map.get(ds.get("signal_id"), "Unknown Signal"),
-                }
-            )
-        return orders
-    except Exception as e:
-        logger.error(f"Could not fetch admin orders: {e}")
-        raise HTTPException(status_code=500, detail="Could not fetch orders.")
+    urls = [r["url"] for r in (res.data or []) if r.get("url")]
+    if not urls:
+        raise HTTPException(status_code=404, detail="None of those store ids resolved to a URL.")
 
-# --- Endpoints: Data Quality ---
-@router.get("/data-quality")
-async def data_quality_metrics(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    res = supabase.table("leads").select("status").execute()
-    all_leads = res.data
-    total = len(all_leads)
-    valid = sum(1 for l in all_leads if l.get("status") == "valid")
-    broken = sum(1 for l in all_leads if l.get("status") == "broken")
-    
-    return {
-        "total": total,
-        "valid_pct": (valid/total*100) if total else 0,
-        "broken_pct": (broken/total*100) if total else 0,
-        "valid_count": valid,
-        "broken_count": broken
-    }
+    task_id = str(uuid.uuid4())
+    urls_path = os.path.join(LOG_DIR, f"{task_id}.urls.txt")
+    log_path = os.path.join(LOG_DIR, f"{task_id}.log")
+    with open(urls_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(urls))
 
-@router.post("/data-quality/recheck")
-async def recheck_urls(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    # Trigger background job to recheck 200 HTTP statuses
-    return {"message": "Recheck background process queued."}
+    cmd = [_scraper_python(), os.path.join(SCRAPER_DIR, "scraper.py"),
+           "--urls-file", urls_path,
+           "--limit", str(len(urls)),
+           "--concurrency", str(req.concurrency)]
+    try:
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            active_tasks[task_id] = subprocess.Popen(
+                cmd, stdout=log_file, stderr=subprocess.STDOUT, cwd=SCRAPER_DIR)
+    except Exception as exc:
+        logger.error("Refresh start failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Failed to start refresh: {exc}")
 
-
-@router.get("/dashboard/metrics")
-async def dashboard_metrics(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    stores_res = supabase.table("stores").select("id", count="exact").limit(0).execute()
-    leads_res = supabase.table("leads").select("status").execute()
-    purchases_res = supabase.table("purchases").select("datasets(price_usd,price_inr)").execute()
-
-    total_stores = stores_res.count or 0
-    leads = leads_res.data or []
-    valid = sum(1 for row in leads if (row.get("status") or "").lower() == "valid")
-    broken = sum(1 for row in leads if (row.get("status") or "").lower() == "broken")
-    total_reviewed = valid + broken
-    broken_pct = round((broken / total_reviewed) * 100, 2) if total_reviewed else 0
-
-    revenue_usd = 0.0
-    for row in purchases_res.data or []:
-        ds = row.get("datasets") or {}
-        try:
-            revenue_usd += float(ds.get("price_usd") or 0)
-        except (TypeError, ValueError):
-            continue
-
-    return {
-        "total_stores": total_stores,
-        "valid_leads": valid,
-        "broken_leads_pct": broken_pct,
-        "total_revenue": round(revenue_usd, 2),
-    }
-
-
-@router.get("/dashboard/data-quality")
-async def dashboard_data_quality(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    leads_res = supabase.table("leads").select("status, store_id, stores!fk_leads_store(niche)").execute()
-    rows = leads_res.data or []
-    valid_count = sum(1 for row in rows if (row.get("status") or "").lower() == "valid")
-    broken_rows = [row for row in rows if (row.get("status") or "").lower() == "broken"]
-    broken_count = len(broken_rows)
-    total_reviewed = valid_count + broken_count
-    valid_pct = round((valid_count / total_reviewed) * 100, 2) if total_reviewed else 0
-
-    fail_by_niche = {}
-    for row in broken_rows:
-        niche = ((row.get("stores") or {}).get("niche") or "Unknown").strip() or "Unknown"
-        fail_by_niche[niche] = fail_by_niche.get(niche, 0) + 1
-    top_failing_niches = sorted(
-        [{"name": k, "count": v} for k, v in fail_by_niche.items()],
-        key=lambda x: x["count"],
-        reverse=True,
-    )[:5]
-
-    return {
-        "valid_pct": valid_pct,
-        "valid_count": valid_count,
-        "broken_count": broken_count,
-        "top_failing_niches": top_failing_niches,
-    }
-
-
-@router.get("/dashboard/inventory")
-async def dashboard_inventory(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    leads_res = supabase.table("leads").select("id, signal_id, stores!fk_leads_store(niche), signals(name)").execute()
-    rows = leads_res.data or []
-
-    by_niche = {}
-    by_signal = {}
-    for row in rows:
-        niche = ((row.get("stores") or {}).get("niche") or "Unknown").strip() or "Unknown"
-        signal_name = ((row.get("signals") or {}).get("name") or "Unknown").strip() or "Unknown"
-        by_niche[niche] = by_niche.get(niche, 0) + 1
-        by_signal[signal_name] = by_signal.get(signal_name, 0) + 1
-
-    return {
-        "leads_by_niche": sorted(
-            [{"name": k, "count": v} for k, v in by_niche.items()],
-            key=lambda x: x["count"],
-            reverse=True,
-        )[:10],
-        "leads_by_signal": sorted(
-            [{"name": k, "count": v} for k, v in by_signal.items()],
-            key=lambda x: x["count"],
-            reverse=True,
-        )[:10],
-    }
-
-
-@router.get("/dashboard/scraper")
-async def dashboard_scraper(admin: dict = Depends(get_current_admin)):
-    latest_log = None
-    latest_mtime = 0.0
-    for filename in os.listdir(LOG_DIR):
-        if not filename.endswith(".log"):
-            continue
-        path = os.path.join(LOG_DIR, filename)
-        mtime = os.path.getmtime(path)
-        if mtime > latest_mtime:
-            latest_mtime = mtime
-            latest_log = path
-
-    if not latest_log:
-        return {
-            "last_run_at": None,
-            "total_scraped": 0,
-            "success_count": 0,
-            "failure_count": 0,
-        }
-
-    with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-
-    success_count = sum(1 for line in lines if "✓ match" in line.lower())
-    failure_count = sum(1 for line in lines if "fetch failed" in line.lower() or "error" in line.lower())
-
-    return {
-        "last_run_at": datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat(),
-        "total_scraped": success_count + failure_count,
-        "success_count": success_count,
-        "failure_count": failure_count,
-    }
-
-
-@router.get("/dashboard/sales")
-async def dashboard_sales(admin: dict = Depends(get_current_admin), supabase: Client = Depends(get_supabase)):
-    seven_days_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    purchases_res = (
-        supabase.table("purchases")
-        .select("created_at, datasets(niche, signal_id, price_usd)")
-        .gte("created_at", seven_days_ago)
-        .execute()
-    )
-    rows = purchases_res.data or []
-
-    total_orders = len(rows)
-    revenue_7d = 0.0
-    niche_counts = {}
-    signal_counts = {}
-    signal_ids = []
-
-    for row in rows:
-        ds = row.get("datasets") or {}
-        try:
-            revenue_7d += float(ds.get("price_usd") or 0)
-        except (TypeError, ValueError):
-            pass
-        niche = (ds.get("niche") or "Unknown").strip() or "Unknown"
-        signal_id = ds.get("signal_id")
-        niche_counts[niche] = niche_counts.get(niche, 0) + 1
-        if signal_id:
-            signal_counts[signal_id] = signal_counts.get(signal_id, 0) + 1
-            signal_ids.append(signal_id)
-
-    signal_name_map = {}
-    unique_signal_ids = list(set(signal_ids))
-    if unique_signal_ids:
-        sig_res = supabase.table("signals").select("id, name").in_("id", unique_signal_ids).execute()
-        signal_name_map = {row["id"]: row.get("name", "Unknown") for row in (sig_res.data or [])}
-
-    top_niche = max(niche_counts, key=niche_counts.get) if niche_counts else "N/A"
-    top_signal_id = max(signal_counts, key=signal_counts.get) if signal_counts else None
-    top_signal = signal_name_map.get(top_signal_id, "N/A") if top_signal_id else "N/A"
-
-    return {
-        "total_orders": total_orders,
-        "revenue_7d": round(revenue_7d, 2),
-        "top_niche": top_niche,
-        "top_signal": top_signal,
-    }
+    return {"task_id": task_id, "stores": len(urls), "serpapi_credits": 0,
+            "message": f"Refreshing {len(urls)} stores."}
