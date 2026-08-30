@@ -28,6 +28,9 @@ origins = [
     "http://127.0.0.1:3001",
     "http://localhost:3002",
     "http://127.0.0.1:3002",
+    "https://platform.glaro.org",
+    "https://admin.glaro.org",
+    "https://glaro.org",
 ]
 env_origins = os.getenv("ALLOWED_ORIGINS")
 if env_origins:
