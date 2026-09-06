@@ -1,7 +1,25 @@
 fastapi>=0.104.0,<0.105.0
 uvicorn[standard]>=0.24.0,<0.25.0
-supabase>=2.3.0,<2.4.0
-httpx>=0.24.0,<0.28.0
+
+# supabase is pinned exactly, and httpx has a floor of 0.26, because loose pins
+# here took production down:
+#
+#   supabase 2.3.x let its own sub-packages float. `supafunc 0.3.1` capped
+#   httpx at <0.25, so a clean install resolved httpx 0.24 — but the unpinned
+#   `gotrue` floated forward to 2.9.1, which calls httpx.Client(proxy=...).
+#   `proxy` was only added in httpx 0.26, so every request that built a
+#   Supabase client died with:
+#       TypeError: Client.__init__() got an unexpected keyword argument 'proxy'
+#
+#   It worked locally only because that venv had httpx 0.28.1 installed in
+#   violation of the old `httpx<0.28.0` pin. Same requirements file, different
+#   resolution, different outcome.
+#
+# supabase 2.16.0 is the newest release that still allows pydantic 1.x —
+# 2.30+ pulls realtime, which requires pydantic>=2.11.7.
+supabase==2.16.0
+httpx>=0.26.0,<0.29.0
+
 pydantic>=1.10.0,<2.0.0
 python-dotenv>=1.0.0
 requests>=2.31.0
