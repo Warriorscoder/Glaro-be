@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from models.requests import SheetQuery
+from services.pricing import price_sheet
 from services.scraper_bridge import (
     MIN_SIGNAL_SCORE,
     build_angle,
@@ -33,8 +34,6 @@ logger = logging.getLogger(__name__)
 
 PREVIEW_LIMIT = 10
 MAX_ROWS = 2000
-
-TIER_ORDER = {"seed": 0, "growing": 1, "established": 2}
 
 # Columns needed to assemble a row. Never select "*": store_observations
 # carries a large JSONB fingerprint and pulling it per row is expensive.
@@ -79,10 +78,8 @@ def _query_stores(supabase: Client, query: "SheetQuery") -> list[dict]:
         q = q.in_("niche", query.niches)
     if query.require_contact:
         q = q.not_.is_("contact_email", "null")
-    if query.min_maturity:
-        allowed = [t for t, rank in TIER_ORDER.items()
-                   if rank >= TIER_ORDER.get(query.min_maturity, 0)]
-        q = q.in_("maturity_tier", allowed)
+    if query.maturity_tiers:
+        q = q.in_("maturity_tier", query.maturity_tiers)
 
     try:
         return (q.limit(MAX_ROWS).execute().data) or []
@@ -154,7 +151,8 @@ def sheet_key(query: "SheetQuery") -> str:
         "+".join(sorted(query.countries)) or "all",
         "+".join(sorted(query.signals)) or "all",
         f"s{query.min_score if query.min_score is not None else MIN_SIGNAL_SCORE}",
-        query.min_maturity or "any",
+        # Tiers are validated and sorted on SheetQuery, so the key is stable.
+        "+".join(query.maturity_tiers) or "any",
         "contact" if query.require_contact else "nocontact",
     ]).lower()
 
@@ -214,8 +212,8 @@ async def get_preview(supabase: Client, query: "SheetQuery") -> dict:
         "sheet_id": (sheet or {}).get("id"),
         "items": rows[:PREVIEW_LIMIT],
         "total_count": len(rows),
-        "price_inr": (sheet or {}).get("price_inr", 3999),
-        "price_usd": (sheet or {}).get("price_usd", 49),
+        # Computed, never stored: checkout reprices from the sheet the same way.
+        "price_usd": price_sheet(len(rows), query.require_contact, query.maturity_tiers),
         "niches": query.niches,
         "countries": query.countries,
         "signals": query.signals,

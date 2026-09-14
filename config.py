@@ -12,12 +12,12 @@ class Settings(BaseModel):
     google_search_api_key: str = os.getenv("GOOGLE_SEARCH_API_KEY", "")
     google_search_cx: str = os.getenv("GOOGLE_SEARCH_CX", "")
 
-    razorpay_key_id: str = os.getenv("RAZORPAY_KEY_ID", "")
-    razorpay_key_secret: str = os.getenv("RAZORPAY_KEY_SECRET", "")
-
-    stripe_secret_key: str = os.getenv("STRIPE_SECRET_KEY", "")
-    stripe_publishable_key: str = os.getenv("STRIPE_PUBLISHABLE_KEY", "")
-    stripe_webhook_secret: str = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+    paddle_api_key: str = os.getenv("PADDLE_API_KEY", "")
+    paddle_client_token: str = os.getenv("PADDLE_CLIENT_TOKEN", "")
+    paddle_webhook_secret: str = os.getenv("PADDLE_WEBHOOK_SECRET", "")
+    paddle_product_id: str = os.getenv("PADDLE_PRODUCT_ID", "")
+    # "sandbox" or "production" — selects the API base URL and Paddle.js environment.
+    paddle_environment: str = os.getenv("PADDLE_ENVIRONMENT", "sandbox")
 
     class Config:
         extra = "ignore"

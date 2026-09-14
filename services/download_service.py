@@ -146,8 +146,8 @@ async def get_user_purchases(user_id: str, supabase: Client) -> list:
     try:
         res = (
             supabase.table("purchases")
-            .select("id,sheet_id,payment_method,created_at,name,"
-                    "sheets(niche,country,signal_slugs,total_rows,price_inr,price_usd)")
+            .select("id,sheet_id,payment_method,amount_usd,created_at,name,"
+                    "sheets(niche,country,signal_slugs,total_rows)")
             .eq("user_id", user_id)
             .eq("status", "completed")
             .order("created_at", desc=True)
@@ -168,8 +168,8 @@ async def get_user_purchases(user_id: str, supabase: Client) -> list:
             "country": sheet.get("country"),
             "signals": sheet.get("signal_slugs") or [],
             "total_rows": sheet.get("total_rows") or 0,
-            "price_inr": sheet.get("price_inr"),
-            "price_usd": sheet.get("price_usd"),
+            # What was paid, not the sheet's current (computed) price.
+            "price_usd": row.get("amount_usd"),
             "payment_method": row.get("payment_method"),
             "purchase_date": row.get("created_at"),
         })

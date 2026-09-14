@@ -1,5 +1,7 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, validator
 from typing import List, Optional
+
+MATURITY_TIERS = ("seed", "growing", "established")
 
 
 class SheetQuery(BaseModel):
@@ -20,8 +22,10 @@ class SheetQuery(BaseModel):
     min_score: Optional[int] = Field(
         None, description="Weighted signal score floor. Defaults to MIN_SIGNAL_SCORE (8)."
     )
-    min_maturity: Optional[str] = Field(
-        None, description="seed | growing | established"
+    maturity_tiers: List[str] = Field(
+        default_factory=list,
+        description="Any of seed | growing | established. Empty means any tier. "
+                    "Each selected tier adds its surcharge (services/pricing.py).",
     )
     require_contact: bool = Field(
         False, description="Only stores with a usable generic contact address."
@@ -31,28 +35,26 @@ class SheetQuery(BaseModel):
         False, description="Upsert a sheet row so this selection can be purchased."
     )
 
-
-class RazorpayOrderRequest(BaseModel):
-    sheet_id: str
-    amount: int = Field(..., description="Amount in paise")
-    currency: str = "INR"
-
-
-class StripeIntentRequest(BaseModel):
-    sheet_id: str
-    amount: int = Field(..., description="Amount in cents")
-    currency: str = "usd"
+    @validator("maturity_tiers")
+    def _known_tiers(cls, tiers: List[str]) -> List[str]:
+        # Reject rather than drop: an ignored tier would silently widen the
+        # sheet and change its price.
+        cleaned = sorted({t.strip().lower() for t in tiers if t and t.strip()})
+        unknown = [t for t in cleaned if t not in MATURITY_TIERS]
+        if unknown:
+            raise ValueError(f"Unknown maturity tier(s): {', '.join(unknown)}")
+        return cleaned
 
 
-class RazorpayVerifyRequest(BaseModel):
-    razorpay_order_id: str
-    razorpay_payment_id: str
-    razorpay_signature: str
+class PaddleTransactionRequest(BaseModel):
+    """No amount field by design: the price is read from `sheets.price_usd`,
+    so the client cannot choose what it pays."""
+
     sheet_id: str
 
 
-class StripeConfirmRequest(BaseModel):
-    payment_intent_id: str
+class PaddleConfirmRequest(BaseModel):
+    transaction_id: str
     sheet_id: str
 
 

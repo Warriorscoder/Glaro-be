@@ -1,64 +1,46 @@
-from fastapi import APIRouter, Depends
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, Request
 from supabase import Client
 
 from config import Settings, get_settings
 from dependencies import get_current_user, get_supabase
-from models.requests import (
-    RazorpayOrderRequest,
-    RazorpayVerifyRequest,
-    StripeConfirmRequest,
-    StripeIntentRequest,
-)
-from models.responses import (
-    RazorpayOrderResponse,
-    StripeIntentResponse,
-    VerificationResponse,
-)
+from models.requests import PaddleConfirmRequest, PaddleTransactionRequest
+from models.responses import PaddleTransactionResponse, VerificationResponse
 from services import payment_service
 
 router = APIRouter(prefix="/api", tags=["Payments"])
 
 
-@router.post("/create-razorpay-order", response_model=RazorpayOrderResponse)
-async def create_razorpay_order(
-    req: RazorpayOrderRequest,
-    user: dict = Depends(get_current_user),
-    settings: Settings = Depends(get_settings),
-):
-    """Create a Razorpay order. Returns order_id and key_id for the frontend checkout."""
-    return await payment_service.create_razorpay_order(req, settings)
-
-
-@router.post("/verify-razorpay-payment", response_model=VerificationResponse)
-async def verify_razorpay_payment(
-    req: RazorpayVerifyRequest,
+@router.post("/paddle/transaction", response_model=PaddleTransactionResponse)
+async def create_paddle_transaction(
+    req: PaddleTransactionRequest,
     user: dict = Depends(get_current_user),
     supabase: Client = Depends(get_supabase),
     settings: Settings = Depends(get_settings),
 ):
-    """Verify Razorpay signature and record purchase in the database."""
-    return await payment_service.verify_razorpay_payment(req, user, supabase, settings)
+    """Create a Paddle transaction priced from the sheet. Returns the id Paddle.js opens."""
+    return await payment_service.create_paddle_transaction(req, user, supabase, settings)
 
 
-@router.post("/create-stripe-intent", response_model=StripeIntentResponse)
-async def create_stripe_intent(
-    req: StripeIntentRequest,
-    user: dict = Depends(get_current_user),
-    settings: Settings = Depends(get_settings),
-):
-    """Create a Stripe PaymentIntent. Returns client_secret for Stripe.js."""
-    return await payment_service.create_stripe_intent(req, user, settings)
-
-
-@router.post("/confirm-stripe-payment", response_model=VerificationResponse)
-async def confirm_stripe_payment(
-    req: StripeConfirmRequest,
+@router.post("/paddle/confirm", response_model=VerificationResponse)
+async def confirm_paddle_transaction(
+    req: PaddleConfirmRequest,
     user: dict = Depends(get_current_user),
     supabase: Client = Depends(get_supabase),
     settings: Settings = Depends(get_settings),
 ):
-    """
-    After Stripe.js confirms payment on the frontend, call this endpoint with
-    the payment_intent_id to verify status and record the purchase.
-    """
-    return await payment_service.confirm_stripe_payment(req, user, supabase, settings)
+    """Verify a completed checkout with Paddle and record the purchase."""
+    return await payment_service.confirm_paddle_transaction(req, user, supabase, settings)
+
+
+@router.post("/webhooks/paddle")
+async def paddle_webhook(
+    request: Request,
+    paddle_signature: Optional[str] = Header(None),
+    supabase: Client = Depends(get_supabase),
+    settings: Settings = Depends(get_settings),
+):
+    """Paddle notifications. Unauthenticated — trust comes from the signature."""
+    raw_body = await request.body()
+    return await payment_service.handle_paddle_webhook(raw_body, paddle_signature, supabase, settings)

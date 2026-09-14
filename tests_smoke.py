@@ -120,7 +120,7 @@ async def main_async() -> int:
         report("GET /changes", await client.get("/api/admin/changes?limit=5"),
                show=lambda b: f"items={len(b['items'])}")
         report("GET /orders", await client.get("/api/admin/orders"),
-               show=lambda b: f"items={len(b['items'])} usd={b['revenue_usd']} inr={b['revenue_inr']}")
+               show=lambda b: f"items={len(b['items'])} usd={b['revenue_usd']}")
         report("GET /scraper/quota", await client.get("/api/admin/scraper/quota"),
                show=lambda b: f"consumed={b['consumed']}/{b['limit']} ({b['month']})")
         report("GET /scraper/history", await client.get("/api/admin/scraper/history?limit=3"),
@@ -142,7 +142,7 @@ async def main_async() -> int:
                                  json={"countries": ["Australia"], "min_score": 8,
                                        "require_contact": True}),
                show=lambda b: (f"total={b['total_count']} preview={len(b['items'])} "
-                               f"usd={b['price_usd']} inr={b['price_inr']}"))
+                               f"usd={b['price_usd']}"))
 
     print()
     if failures:

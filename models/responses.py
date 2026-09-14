@@ -32,25 +32,18 @@ class PreviewResponse(BaseModel):
     sheet_id: Optional[str] = None
     items: List[SheetRow]
     total_count: int
-    price_inr: Optional[int] = None
+    # Computed by services/pricing.py from total_count and the filters — never stored.
     price_usd: Optional[int] = None
     niches: List[str] = Field(default_factory=list)
     countries: List[str] = Field(default_factory=list)
     signals: List[str] = Field(default_factory=list)
 
 
-class RazorpayOrderResponse(BaseModel):
-    order_id: str
-    amount: int
-    currency: str
-    key_id: str
-
-
-class StripeIntentResponse(BaseModel):
-    client_secret: str
-    amount: int
-    currency: str
-    publishable_key: str
+class PaddleTransactionResponse(BaseModel):
+    transaction_id: str
+    client_token: str
+    environment: str
+    customer_email: Optional[str] = None
 
 
 class VerificationResponse(BaseModel):
@@ -66,7 +59,7 @@ class PurchaseItem(BaseModel):
     country: Optional[str] = None
     signals: List[str] = Field(default_factory=list)
     total_rows: int = 0
-    price_inr: Optional[int] = None
-    price_usd: Optional[int] = None
+    # What the buyer paid (purchases.amount_usd), not the sheet's current price.
+    price_usd: Optional[float] = None
     payment_method: Optional[str] = None
     purchase_date: datetime

@@ -28,6 +28,8 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+
+from services.pricing import filters_from_sheet_key, price_sheet
 from pydantic import BaseModel
 from supabase import Client
 
@@ -476,10 +478,15 @@ async def list_sheets(
     try:
         res = (supabase.table("sheets").select("*")
                .order("last_built_at", desc=True).execute())
-        return res.data or []
     except Exception as exc:
         logger.error("Sheet list failed: %s", exc)
         raise HTTPException(status_code=500, detail="Database error.")
+    # Sheets carry no stored price; show what checkout would charge today.
+    return [
+        {**s, "price_usd": price_sheet(s.get("total_rows") or 0,
+                                       *filters_from_sheet_key(s.get("query_hash")))}
+        for s in res.data or []
+    ]
 
 
 @router.get("/sheets/{sheet_id}/rows")
@@ -892,25 +899,24 @@ async def list_orders(
 ):
     try:
         res = (supabase.table("purchases")
-               .select("id,user_id,sheet_id,payment_id,payment_method,status,created_at,"
-                       "sheets(niche,country,signal_slugs,total_rows,price_inr,price_usd)")
+               .select("id,user_id,sheet_id,payment_id,payment_method,status,amount_usd,created_at,"
+                       "sheets(niche,country,signal_slugs,total_rows)")
                .order("created_at", desc=True).execute())
     except Exception as exc:
         logger.error("Orders query failed: %s", exc)
         raise HTTPException(status_code=500, detail="Database error.")
 
-    orders, revenue_usd, revenue_inr = [], 0.0, 0.0
+    orders, revenue_usd = [], 0.0
     for row in res.data or []:
         sheet = row.get("sheets") or {}
         if row.get("status") == "completed":
-            revenue_usd += float(sheet.get("price_usd") or 0)
-            revenue_inr += float(sheet.get("price_inr") or 0)
+            revenue_usd += float(row.get("amount_usd") or 0)
+        # amount_usd stays top-level: the Orders and Users pages read it there.
         orders.append({**row, "sheet": sheet})
 
     return {
         "items": orders,
         "revenue_usd": round(revenue_usd, 2),
-        "revenue_inr": round(revenue_inr, 2),
     }
 
 
