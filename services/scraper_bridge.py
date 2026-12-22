@@ -50,6 +50,11 @@ def _load_from_scraper() -> dict:
             "MIN_SIGNAL_SCORE": scraper_config.MIN_SIGNAL_SCORE,
             "MIN_BLOG_ARTICLES": scraper_config.MIN_BLOG_ARTICLES,
             "DETECTOR_VERSION": scraper_config.DETECTOR_VERSION,
+            "WEEKLY_RUN_WEEKDAY": scraper_config.WEEKLY_RUN_WEEKDAY,
+            "WEEKLY_RUN_UTC_HOUR": scraper_config.WEEKLY_RUN_UTC_HOUR,
+            "WEEKLY_RUN_UTC_MINUTE": scraper_config.WEEKLY_RUN_UTC_MINUTE,
+            "WEEKLY_MONTHLY_CREDITS": scraper_config.WEEKLY_MONTHLY_CREDITS,
+            "MANUAL_CREDIT_RESERVE": scraper_config.MANUAL_CREDIT_RESERVE,
             "ANGLE_PRIORITY": list(scraper_outreach.ANGLE_PRIORITY),
             "SHEET_COLUMNS": list(scraper_export.COLUMNS),
             "signal_score": scraper_outreach.signal_score,
@@ -87,6 +92,12 @@ DETECTOR_VERSION: str = _loaded.get("DETECTOR_VERSION", "unknown")
 # events, so it must come from the scraper rather than be duplicated here.
 STORE_FRESHNESS_DAYS: int = _loaded.get("STORE_FRESHNESS_DAYS", 7)
 ANGLE_PRIORITY: list = _loaded.get("ANGLE_PRIORITY", [])
+# Weekly scheduled job (scraper/weekly_run.py). The workflow cron mirrors these.
+WEEKLY_RUN_WEEKDAY: int = _loaded.get("WEEKLY_RUN_WEEKDAY", 0)
+WEEKLY_RUN_UTC_HOUR: int = _loaded.get("WEEKLY_RUN_UTC_HOUR", 2)
+WEEKLY_RUN_UTC_MINUTE: int = _loaded.get("WEEKLY_RUN_UTC_MINUTE", 17)
+WEEKLY_MONTHLY_CREDITS: int = _loaded.get("WEEKLY_MONTHLY_CREDITS", 200)
+MANUAL_CREDIT_RESERVE: int = _loaded.get("MANUAL_CREDIT_RESERVE", 50)
 SHEET_COLUMNS: list = _loaded.get("SHEET_COLUMNS", [])
 
 
@@ -106,6 +117,8 @@ summarize_evidence = _loaded.get("summarize_evidence", lambda signals: {})
 __all__ = [
     "COUNTRIES", "NICHES", "SIGNAL_SLUGS", "SIGNAL_WEIGHTS", "MIN_SIGNAL_SCORE",
     "STORE_FRESHNESS_DAYS",
+    "WEEKLY_RUN_WEEKDAY", "WEEKLY_RUN_UTC_HOUR", "WEEKLY_RUN_UTC_MINUTE",
+    "WEEKLY_MONTHLY_CREDITS", "MANUAL_CREDIT_RESERVE",
     "MIN_BLOG_ARTICLES", "DETECTOR_VERSION", "ANGLE_PRIORITY", "SHEET_COLUMNS",
     "SCRAPER_AVAILABLE", "signal_score", "build_angle", "summarize_evidence",
 ]

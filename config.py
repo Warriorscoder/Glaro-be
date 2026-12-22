@@ -19,6 +19,13 @@ class Settings(BaseModel):
     # "sandbox" or "production" — selects the API base URL and Paddle.js environment.
     paddle_environment: str = os.getenv("PADDLE_ENVIRONMENT", "sandbox")
 
+    # Weekly scheduled scrape — "Run now" dispatches this GitHub workflow.
+    # Fine-grained PAT, Actions: read & write on the scraper repo only.
+    github_dispatch_token: str = os.getenv("GITHUB_DISPATCH_TOKEN", "")
+    github_scraper_repo: str = os.getenv("GITHUB_SCRAPER_REPO", "VynexManagement/Vynex-scrapper")
+    github_workflow_file: str = os.getenv("GITHUB_WORKFLOW_FILE", "weekly-scrape.yml")
+    github_workflow_ref: str = os.getenv("GITHUB_WORKFLOW_REF", "main")
+
     class Config:
         extra = "ignore"
 

@@ -149,6 +149,11 @@ async def overview(
     except Exception:
         pass
 
+    # Imported here: routers.scheduled_runs is a sibling router, and the
+    # Overview card is its only consumer in this module.
+    from routers.scheduled_runs import latest_summary
+    last_scheduled_run = latest_summary(supabase)
+
     return {
         "stores": total_stores,
         "observations": count("store_observations"),
@@ -161,6 +166,7 @@ async def overview(
         "coverage": coverage,
         "quota": quota,
         "last_run": last_run,
+        "last_scheduled_run": last_scheduled_run,
         "detector_version": DETECTOR_VERSION,
     }
 

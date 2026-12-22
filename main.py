@@ -3,7 +3,7 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import admin, catalog, downloads, leads, payments
+from routers import admin, catalog, downloads, leads, payments, scheduled_runs
 
 # ── Logging ──────────────────────────────────
 logging.basicConfig(
@@ -51,6 +51,7 @@ app.include_router(catalog.router)
 app.include_router(payments.router)
 app.include_router(downloads.router)
 app.include_router(admin.router)
+app.include_router(scheduled_runs.router)
 
 
 # ── Health check ─────────────────────────────

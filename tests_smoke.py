@@ -133,6 +133,22 @@ async def main_async() -> int:
                show=lambda b: (f"threshold={b['threshold_days']}d total={b['total']} "
                                f"cap={b['batch_cap']} credits={b['serpapi_credits']}"))
 
+        print("\n-- scheduled runs (requires migration 08) --")
+        runs = await client.get("/api/admin/scheduled-runs?limit=3")
+        report("GET /scheduled-runs", runs,
+               show=lambda b: f"runs={len(b.get('items') or [])} "
+                              f"weekly={b['month']['weekly_credits_used']}/{b['month']['weekly_credits_budget']} "
+                              f"next={b['schedule']['next_run_at']}")
+        items = (runs.json().get("items") or []) if runs.status_code == 200 else []
+        if items:
+            report("GET /scheduled-runs/{id}",
+                   await client.get(f"/api/admin/scheduled-runs/{items[0]['id']}"),
+                   show=lambda b: f"status={b.get('status')} report_keys={sorted((b.get('report') or {}).keys())}")
+        report("GET /scheduled-runs/{bad id}",
+               await client.get("/api/admin/scheduled-runs/not-a-uuid"), expect=(404,))
+        # POST /scheduled-runs/dispatch is deliberately not exercised: it starts
+        # a real GitHub workflow that spends SerpAPI credits.
+
         print("\n-- public --")
         report("GET /api/catalog", await client.get("/api/catalog"),
                show=lambda b: (f"niches={len(b['niches'])} countries={len(b['countries'])} "
