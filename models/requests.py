@@ -1,65 +1,49 @@
-from pydantic import BaseModel, Field, validator
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-MATURITY_TIERS = ("seed", "growing", "established")
-
-
-class SheetQuery(BaseModel):
-    """Filters for assembling a sheet from stores already in the database.
-
-    Qualification is maturity -> gap -> contact, in that order. `min_score` is
-    weighted rather than a plain signal count: counting gaps equally qualifies
-    ~96% of stores, because the two commonest gaps appear on ~80% of the market.
-    """
-
-    niches: List[str] = Field(default_factory=list)
-    countries: List[str] = Field(default_factory=list)
-    signals: List[str] = Field(
-        default_factory=list,
-        description="Signal slugs the store must be missing. Empty means any.",
-    )
-
-    min_score: Optional[int] = Field(
-        None, description="Weighted signal score floor. Defaults to MIN_SIGNAL_SCORE (8)."
-    )
-    maturity_tiers: List[str] = Field(
-        default_factory=list,
-        description="Any of seed | growing | established. Empty means any tier. "
-                    "Each selected tier adds its surcharge (services/pricing.py).",
-    )
-    require_contact: bool = Field(
-        False, description="Only stores with a usable generic contact address."
-    )
-
-    persist: bool = Field(
-        False, description="Upsert a sheet row so this selection can be purchased."
-    )
-
-    @validator("maturity_tiers")
-    def _known_tiers(cls, tiers: List[str]) -> List[str]:
-        # Reject rather than drop: an ignored tier would silently widen the
-        # sheet and change its price.
-        cleaned = sorted({t.strip().lower() for t in tiers if t and t.strip()})
-        unknown = [t for t in cleaned if t not in MATURITY_TIERS]
-        if unknown:
-            raise ValueError(f"Unknown maturity tier(s): {', '.join(unknown)}")
-        return cleaned
+from pydantic import BaseModel, Field, constr, validator
 
 
-class PaddleTransactionRequest(BaseModel):
-    """No amount field by design: the price is read from `sheets.price_usd`,
-    so the client cannot choose what it pays."""
+class OrderRequest(BaseModel):
+    """What the customer picked. No price and no store count: the server sets both."""
 
-    sheet_id: str
+    signals: List[str] = Field(..., min_items=1, max_items=20)
+    match: Literal["all", "any"] = "all"
+    niches: List[str] = Field(default_factory=list, max_items=20)
+    countries: List[Literal["USA", "Australia"]] = Field(default_factory=list)
+    maturity_tiers: List[Literal["seed", "growing", "established"]] = Field(default_factory=list)
+    require_contact: bool = False
+
+    class Config:
+        # An ignored filter would sell the customer something they did not ask for.
+        extra = "forbid"
+
+    @validator("signals", "niches", "countries", "maturity_tiers")
+    def _no_repeats(cls, values):
+        return list(dict.fromkeys(values))
 
 
-class PaddleConfirmRequest(BaseModel):
-    transaction_id: str
-    sheet_id: str
+class RenameRequest(BaseModel):
+    name: constr(strip_whitespace=True, min_length=1, max_length=255)
 
 
-class RenamePurchaseRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=255)
+class SignalUpdate(BaseModel):
+    """Only the fields sent are changed. The slug is fixed: the scraper uses it."""
+
+    name: Optional[constr(max_length=80)] = None
+    group_name: Optional[Literal["Retention", "Trust and conversion", "Traffic"]] = None
+    what_it_means: Optional[constr(max_length=1000)] = None
+    what_to_sell: Optional[constr(max_length=1000)] = None
+    limits: Optional[constr(max_length=1000)] = None
+    technical_note: Optional[constr(max_length=2000)] = None
+    is_active: Optional[bool] = None
+
+    class Config:
+        extra = "forbid"
+
+
+class AdminAdd(BaseModel):
+    email: constr(strip_whitespace=True, min_length=3, max_length=320)
+
 
 class SignalLabelRequest(BaseModel):
     """A human judgement on one detected signal, for the precision corpus."""
@@ -69,16 +53,24 @@ class SignalLabelRequest(BaseModel):
     note: Optional[str] = None
 
 
-class ScraperRunRequest(BaseModel):
-    """Mirrors the scraper CLI. Every flag here changed in the v2 rebuild."""
+class StoreUpdate(BaseModel):
+    """Admin corrections. The scraper never overrides them."""
 
-    niche: Optional[str] = None
-    country: Optional[str] = None
-    signals: List[str] = Field(default_factory=list)
-    limit: int = 50
-    concurrency: int = 3
-    min_score: Optional[int] = None
-    min_maturity: Optional[str] = None
-    require_contact: bool = False
-    urls_file: Optional[str] = None
-    dry_run: bool = False
+    niche: Optional[Literal["Beauty", "Fashion", "Fitness", "Jewelry", "Pets", "Home",
+                            "Electronics", "Sports", "Other"]] = None
+    country: Optional[Literal["USA", "Australia"]] = None
+    hidden: Optional[bool] = None
+
+    class Config:
+        extra = "forbid"
+
+
+class JobRequest(BaseModel):
+    """A scraper job for GitHub Actions. Only `discover` spends search credits."""
+
+    job: Literal["weekly", "discover", "refresh", "recheck", "rescore"]
+    niche: Optional[Literal["Beauty", "Fashion", "Fitness", "Jewelry", "Pets", "Home",
+                            "Electronics", "Sports"]] = None
+    country: Optional[Literal["USA", "Australia"]] = None
+    credits: int = Field(0, ge=0, le=5)
+    limit: int = Field(200, ge=1, le=1000)

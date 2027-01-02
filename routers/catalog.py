@@ -6,86 +6,44 @@ from fastapi import APIRouter, Depends
 from supabase import Client
 
 from dependencies import get_supabase
+from services.constants import MARKETS, NICHES
+from services.order_service import db_call
 
 router = APIRouter(prefix="/api", tags=["Catalog"])
 
 
 @router.get("/catalog")
-async def get_catalog(supabase: Client = Depends(get_supabase)):
-    """
-    Distinct niches and countries from stores, plus active signals for multi-select UIs.
-
-    Only active stores contribute, so dead and unreachable ones do not create
-    filter options that return nothing.
-    """
-    niches: list[str] = []
-    countries: list[str] = []
-    signals: list[dict] = []
-
-    try:
-        n_res = supabase.table("stores").select("niche").eq("status", "active").execute()
-        seen_n = set()
-        for row in n_res.data or []:
-            v = (row.get("niche") or "").strip()
-            if v and v not in seen_n:
-                seen_n.add(v)
-                niches.append(v)
-        niches.sort(key=str.lower)
-    except Exception:
-        pass
-
-    try:
-        c_res = supabase.table("stores").select("country").eq("status", "active").execute()
-        seen_c = set()
-        for row in c_res.data or []:
-            v = (row.get("country") or "").strip()
-            if v and v not in seen_c:
-                seen_c.add(v)
-                countries.append(v)
-        countries.sort(key=str.lower)
-    except Exception:
-        pass
-
-    try:
-        s_res = (
-            supabase.table("signals")
-            .select("id, slug, name, description")
-            .order("name")
-            .execute()
-        )
-        for row in s_res.data or []:
-            signals.append(
-                {
-                    "id": row["id"],
-                    "slug": row.get("slug"),
-                    "name": row["name"],
-                    "description": row.get("description"),
-                }
-            )
-    except Exception:
-        # Table missing or RLS — fall back to empty; frontend still has static fallbacks
-        signals = []
-
-    return {"niches": niches, "countries": countries, "signals": signals}
+def get_catalog(supabase: Client = Depends(get_supabase)):
+    """Everything the finder and the website offer, with live store counts."""
+    counts = db_call("Catalog", lambda: supabase.rpc("catalog_counts", {}).execute().data)
+    return {
+        "niches": [n for n in NICHES if counts["niches"].get(n)],
+        "countries": MARKETS,
+        "signals": _active_signals(supabase),
+        "total_stores": counts["total"],
+        "niche_counts": counts["niches"],
+        "country_counts": counts["countries"],
+    }
 
 
 @router.get("/signals")
-async def get_signals_catalog(supabase: Client = Depends(get_supabase)):
-    """
-    Get all active signals (is_active = True) for the public-facing Signal Library.
-    """
-    try:
-        res = (
-            supabase.table("signals")
-            .select("id, slug, name, description")
-            .eq("is_active", True)
-            .order("name")
-            .execute()
-        )
-        return res.data or []
-    except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.error(f"Error fetching signals catalog: {e}")
-        return []
+def get_signals_catalog(supabase: Client = Depends(get_supabase)):
+    """Signals that are switched on, for the website and the signal guide."""
+    return _active_signals(supabase)
 
+
+def _active_signals(supabase: Client) -> list[dict]:
+    """Texts, and how many sellable stores each applies to."""
+    signals = db_call("Signals", lambda: (
+        supabase.table("signals")
+        .select("id,slug,name,group_name,what_it_means,what_to_sell,limits")
+        .eq("is_active", True).order("group_name").order("name").execute().data)) or []
+    counts = {r["slug"]: r for r in db_call("Signal counts", lambda: (
+        supabase.rpc("signal_counts", {}).execute().data)) or []}
+    out = []
+    for s in signals:
+        c = counts.get(s["slug"]) or {}
+        share = round(100 * c["stores"] / c["total"]) if c.get("total") else None
+        # `description` is what the current pages read.
+        out.append({**s, "description": s["what_it_means"], "stores": c.get("stores", 0), "share_pct": share})
+    return out

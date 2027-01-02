@@ -44,9 +44,7 @@ async def main_async() -> int:
 
         print("-- overview --")
         report("GET /overview", await client.get("/api/admin/overview"),
-               show=lambda b: (f"stores={b['stores']} obs={b['observations']} "
-                               f"changes={b['changes']} rows={b['sheet_rows']} "
-                               f"stale={b['stale_stores']} contactable={b['contactable_pct']}%"))
+               show=lambda b: f"sellable={b['sellable_stores']} hidden={b['hidden_stores']} stale={b['stale_stores']}")
 
         print("\n-- stores --")
         report("GET /stores", await client.get("/api/admin/stores?page_size=5"),
@@ -88,11 +86,9 @@ async def main_async() -> int:
                    show=lambda b: f"fingerprint keys={len(b.get('fingerprint') or {})}")
 
         print("\n-- signals --")
+        print("   (needs migrations 09, 10 and 11)")
         report("GET /signals", await client.get("/api/admin/signals"),
-               show=lambda b: (f"n={len(b['signals'])} pop={b['population']} "
-                               f"min_score={b['min_score']} | " +
-                               ", ".join(f"{s['slug'].replace('no_','')}={s['fires_pct']}%"
-                                         for s in b["signals"][:4])))
+               show=lambda b: f"n={len(b['signals'])} stores={b['total_stores']}")
 
         print("\n-- review (requires migration 05) --")
         report("GET /review/queue", await client.get("/api/admin/review/queue?limit=5"),
@@ -103,37 +99,21 @@ async def main_async() -> int:
                show=lambda b: f"signals={len(b['signals'])} labels={b['total_labels']}")
 
         print("\n-- sheets --")
-        report("POST /sheets/build (score>=8 + contact)",
-               await client.post("/api/admin/sheets/build",
-                                 json={"countries": ["Australia"], "min_score": 8,
-                                       "require_contact": True, "persist": False}),
-               show=lambda b: f"total={b['total']} distinct_angles={b['distinct_angles']}")
-        report("POST /sheets/build (ungated)",
-               await client.post("/api/admin/sheets/build",
-                                 json={"countries": ["Australia"], "min_score": 0,
-                                       "persist": False}),
-               show=lambda b: f"total={b['total']} distinct_angles={b['distinct_angles']}")
-        report("GET /sheets", await client.get("/api/admin/sheets"),
-               show=lambda b: f"n={len(b)}")
+        pick = {"signals": ["no_reviews", "no_live_chat"], "match": "any"}
+        report("POST /sheets/preview", await client.post("/api/admin/sheets/preview", json=pick),
+               show=lambda b: f"count={b['count']} usd={b['price_usd']} openers={b['distinct_openers']}")
 
         print("\n-- changes / orders / scraper --")
         report("GET /changes", await client.get("/api/admin/changes?limit=5"),
                show=lambda b: f"items={len(b['items'])}")
         report("GET /orders", await client.get("/api/admin/orders"),
-               show=lambda b: f"items={len(b['items'])} usd={b['revenue_usd']}")
-        report("GET /scraper/quota", await client.get("/api/admin/scraper/quota"),
-               show=lambda b: f"consumed={b['consumed']}/{b['limit']} ({b['month']})")
-        report("GET /scraper/history", await client.get("/api/admin/scraper/history?limit=3"),
-               show=lambda b: f"runs={len(b)}")
-        report("GET /scraper/detector-status",
-               await client.get("/api/admin/scraper/detector-status"),
-               show=lambda b: (f"version={b['detector_version']} "
-                               f"stale={b['stale_version_stores']}/{b['scored_stores']}"))
-        report("GET /refresh/preview", await client.get("/api/admin/refresh/preview?limit=5"),
-               show=lambda b: (f"threshold={b['threshold_days']}d total={b['total']} "
-                               f"cap={b['batch_cap']} credits={b['serpapi_credits']}"))
+               show=lambda b: f"items={len(b['items'])} total={b['total']} usd={b['revenue_usd']}")
+        report("GET /users", await client.get("/api/admin/users"),
+               show=lambda b: f"items={len(b['items'])} total={b['total']}")
+        report("GET /admins", await client.get("/api/admin/admins"),
+               show=lambda b: f"admins={len(b['items'])} log={len(b['log'])}")
 
-        print("\n-- scheduled runs (requires migration 08) --")
+        print("\n-- scheduled runs (requires migrations 08 and 11) --")
         runs = await client.get("/api/admin/scheduled-runs?limit=3")
         report("GET /scheduled-runs", runs,
                show=lambda b: f"runs={len(b.get('items') or [])} "
@@ -145,20 +125,16 @@ async def main_async() -> int:
                    await client.get(f"/api/admin/scheduled-runs/{items[0]['id']}"),
                    show=lambda b: f"status={b.get('status')} report_keys={sorted((b.get('report') or {}).keys())}")
         report("GET /scheduled-runs/{bad id}",
-               await client.get("/api/admin/scheduled-runs/not-a-uuid"), expect=(404,))
-        # POST /scheduled-runs/dispatch is deliberately not exercised: it starts
+               await client.get("/api/admin/scheduled-runs/not-a-uuid"), expect=(404, 422))
+        # POST /scraper/jobs is deliberately not exercised: it starts
         # a real GitHub workflow that spends SerpAPI credits.
 
         print("\n-- public --")
         report("GET /api/catalog", await client.get("/api/catalog"),
                show=lambda b: (f"niches={len(b['niches'])} countries={len(b['countries'])} "
                                f"signals={len(b['signals'])}"))
-        report("POST /api/sheet-preview",
-               await client.post("/api/sheet-preview",
-                                 json={"countries": ["Australia"], "min_score": 8,
-                                       "require_contact": True}),
-               show=lambda b: (f"total={b['total_count']} preview={len(b['items'])} "
-                               f"usd={b['price_usd']}"))
+        report("POST /api/search/count", await client.post("/api/search/count", json=pick),
+               show=lambda b: f"count={b['count']} usd={b['price_usd']}")
 
     print()
     if failures:

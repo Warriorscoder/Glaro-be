@@ -1,13 +1,9 @@
-"""Paddle Billing checkout for one-off sheet purchases.
+"""Paddle Billing checkout for orders.
 
-Flow: the backend creates a Paddle transaction priced by `services/pricing.py`
-from the sheet's store count and filters (the client never sends an amount),
-and the amount charged is snapshotted on `purchases.amount_usd`. The frontend
-opens Paddle.js on that
-transaction id, and the purchase is recorded twice over — by the synchronous
-`confirm` call after checkout and by the signed webhook. Both paths are
-idempotent on `purchases.payment_id` (UNIQUE), so whichever lands second is a
-no-op.
+The server creates the Paddle transaction from the order's frozen price and
+saves its id on the order. Payments and refunds are matched on that id only, so
+nothing the browser sends can attach a payment to an order. Payment is recorded
+by both `confirm` and the webhook; `record_order_payment` is safe to repeat.
 """
 
 import hashlib
@@ -22,9 +18,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from config import Settings
-from models.requests import PaddleConfirmRequest, PaddleTransactionRequest
-from models.responses import PaddleTransactionResponse, VerificationResponse
-from services.pricing import filters_from_sheet_key, price_sheet
+from services.order_service import db_call, own_order
 
 logger = logging.getLogger(__name__)
 
@@ -81,176 +75,129 @@ def _paddle_request(method: str, path: str, settings: Settings, payload: Optiona
 
 
 # ──────────────────────────────────────────────
-# Purchases
+# Recording a payment
 # ──────────────────────────────────────────────
 
-def _amount_paid_usd(transaction: dict) -> Optional[float]:
-    """Pre-tax subtotal of a Paddle transaction, in dollars. Paddle sends
-    totals as strings in minor units ("6600" = $66.00)."""
-    subtotal = ((transaction.get("details") or {}).get("totals") or {}).get("subtotal")
+def _amount_usd(transaction: dict) -> Optional[float]:
+    """Charged before tax, in dollars. None if charged in another currency, and
+    then the order's own USD price is recorded instead."""
+    totals = (transaction.get("details") or {}).get("totals") or {}
+    if (totals.get("currency_code") or transaction.get("currency_code")) != "USD":
+        return None
     try:
-        return round(int(subtotal) / 100, 2)
-    except (TypeError, ValueError):
+        return round((int(totals["subtotal"]) - int(totals.get("discount") or 0)) / 100, 2)
+    except (KeyError, TypeError, ValueError):
         return None
 
 
-def _record_purchase(
-    supabase: Client,
-    user_id: str,
-    sheet_id: str,
-    transaction_id: str,
-    amount_usd: Optional[float],
-) -> None:
-    """Insert a completed purchase once per Paddle transaction.
-
-    Raises on a database failure so the caller can surface it — the webhook
-    returns 500 and Paddle retries, which is what recovers a lost write.
-    """
-    existing = (
-        supabase.table("purchases")
-        .select("id")
-        .eq("payment_id", transaction_id)
-        .execute()
-    )
-    if existing.data:
-        return
+def _checkout_email(transaction: dict, settings: Settings) -> Optional[str]:
+    """The email typed at Paddle. Useful for support, never worth failing for."""
+    if not transaction.get("customer_id"):
+        return None
     try:
-        supabase.table("purchases").insert(
-            {
-                "user_id": user_id,
-                "sheet_id": sheet_id,
-                "payment_id": transaction_id,
-                "payment_method": "paddle",
-                "status": "completed",
-                # Snapshot: sheet prices are computed and change as inventory grows.
-                "amount_usd": amount_usd,
-            }
-        ).execute()
-    except Exception as e:
-        # Confirm and webhook can race past the select above; the UNIQUE
-        # constraint on payment_id turns the loser into a duplicate-key error.
-        if "duplicate" in str(e).lower() or "23505" in str(e):
-            return
-        raise
+        return _paddle_request("GET", f"/customers/{transaction['customer_id']}", settings).get("email")
+    except HTTPException:
+        return None
+
+
+def _record_payment(supabase: Client, transaction: dict, settings: Settings) -> Optional[dict]:
+    return supabase.rpc("record_order_payment", {
+        "p_transaction": transaction["id"],
+        "p_amount": _amount_usd(transaction),
+        "p_email": _checkout_email(transaction, settings),
+    }).execute().data
 
 
 # ──────────────────────────────────────────────
 # Checkout
 # ──────────────────────────────────────────────
 
-async def create_paddle_transaction(
-    req: PaddleTransactionRequest,
-    user: dict,
-    supabase: Client,
-    settings: Settings,
-) -> PaddleTransactionResponse:
+def _new_transaction(order: dict, user: dict, settings: Settings) -> dict:
+    return _paddle_request("POST", "/transactions", settings, {
+        "items": [{
+            "quantity": 1,
+            # Non-catalog price: orders are priced individually, so the price
+            # lives on the transaction, attached to one product.
+            "price": {
+                "product_id": settings.paddle_product_id,
+                "name": "Glaro store list",
+                "description": f"{order['store_count']} Shopify stores",
+                "unit_price": {"amount": str(order["price_usd"] * 100), "currency_code": "USD"},
+                # Paddle adds tax on top, as the site says.
+                "tax_mode": "external",
+                # min == max hides Paddle's quantity stepper: an order is bought once.
+                "quantity": {"minimum": 1, "maximum": 1},
+            },
+        }],
+        "custom_data": {"order_id": order["id"], "user_id": user["id"]},
+    })
+
+
+def open_checkout(supabase: Client, order_id: str, user: dict, settings: Settings) -> dict:
     _require_paddle(settings)
     if not settings.paddle_product_id:
         raise HTTPException(status_code=503, detail="Paddle product is not configured.")
 
-    try:
-        res = (
-            supabase.table("sheets")
-            .select("id,query_hash,description,total_rows")
-            .eq("id", req.sheet_id)
-            .execute()
-        )
-    except Exception as e:
-        logger.error(f"Sheet lookup failed for {req.sheet_id}: {e}")
-        raise HTTPException(status_code=500, detail="Could not load the sheet.")
-    if not res.data:
-        raise HTTPException(status_code=404, detail="Sheet not found.")
+    order = own_order(supabase, order_id, user, ",paddle_transaction_id")
+    if order["status"] == "paid":
+        raise HTTPException(status_code=409, detail="This order is already paid. You can find it in your library.")
+    if order["status"] != "pending":
+        raise HTTPException(status_code=410, detail="This order has expired. Please start a new one.")
 
-    sheet = res.data[0]
-    total_rows = sheet.get("total_rows") or 0
-    if total_rows == 0:
-        raise HTTPException(status_code=400, detail="This sheet has no stores.")
-    # Same function the preview used, fed the filters encoded in the sheet key,
-    # so the checkout total matches what /query showed.
-    price_usd = price_sheet(total_rows, *filters_from_sheet_key(sheet.get("query_hash")))
-    description = sheet.get("description") or f"{total_rows} qualified store(s)"
+    # Reuse the open transaction, so two tabs cannot charge the customer twice.
+    current = order.get("paddle_transaction_id")
+    if current:
+        existing = _paddle_request("GET", f"/transactions/{current}", settings)
+        if existing.get("status") in SETTLED_STATUSES:
+            db_call("Payment record", lambda: _record_payment(supabase, existing, settings))
+            raise HTTPException(status_code=409, detail="This order is already paid. You can find it in your library.")
 
-    transaction = _paddle_request(
-        "POST",
-        "/transactions",
-        settings,
-        {
-            "items": [
-                {
-                    "quantity": 1,
-                    # Non-catalog price: sheets are priced individually, so the
-                    # price lives on the transaction, attached to one product.
-                    "price": {
-                        "product_id": settings.paddle_product_id,
-                        "name": "Glaro lead sheet",
-                        "description": description[:500],
-                        "unit_price": {
-                            "amount": str(int(price_usd) * 100),
-                            "currency_code": "USD",
-                        },
-                        # Exclusive of tax: the formula price is what we net in
-                        # every country, and Paddle adds tax on top at checkout —
-                        # matching "plus applicable tax" on the site and /preview,
-                        # and purchases.amount_usd (the pre-tax subtotal).
-                        "tax_mode": "external",
-                        # A purchase is exactly one sheet. Paddle defaults to
-                        # 1–100 and shows a +/- stepper, which would let a buyer
-                        # pay for several copies of a sheet they receive once.
-                        # min == max hides the stepper.
-                        "quantity": {"minimum": 1, "maximum": 1},
-                    },
-                }
-            ],
-            # Read back by confirm and the webhook to attribute the payment.
-            "custom_data": {"sheet_id": req.sheet_id, "user_id": user["id"]},
-        },
-    )
+    if not current or existing.get("status") == "canceled":
+        new_id = _new_transaction(order, user, settings)["id"]
 
-    return PaddleTransactionResponse(
-        transaction_id=transaction["id"],
-        client_token=settings.paddle_client_token,
-        environment=settings.paddle_environment,
-        customer_email=user.get("email") or None,
-    )
+        def claim():
+            q = (supabase.table("orders").update({"paddle_transaction_id": new_id})
+                 .eq("id", order_id).eq("status", "pending"))
+            q = q.eq("paddle_transaction_id", current) if current else q.is_("paddle_transaction_id", "null")
+            return q.execute().data
+
+        if db_call("Checkout", claim):
+            current = new_id
+        else:
+            # Another tab got there first. Use its transaction; ours is never opened.
+            current = own_order(supabase, order_id, user, ",paddle_transaction_id").get("paddle_transaction_id")
+            if not current:
+                raise HTTPException(status_code=409, detail="This order changed. Please try again.")
+
+    return {
+        "transaction_id": current,
+        "client_token": settings.paddle_client_token,
+        "environment": settings.paddle_environment,
+        "customer_email": user.get("email") or None,
+    }
 
 
-async def confirm_paddle_transaction(
-    req: PaddleConfirmRequest,
-    user: dict,
-    supabase: Client,
-    settings: Settings,
-) -> VerificationResponse:
-    """Called by the frontend after `checkout.completed`. Verifies the
-    transaction with Paddle rather than trusting the browser event."""
+def confirm(supabase: Client, order_id: str, user: dict, settings: Settings) -> dict:
+    """Called after checkout closes. Asks Paddle rather than trusting the browser.
+    409 means "not settled yet": the page keeps waiting."""
+    order = own_order(supabase, order_id, user, ",paddle_transaction_id")
+    if order["status"] == "paid":
+        return {"order_id": order_id, "status": "paid"}
+    if order["status"] == "refunded":
+        raise HTTPException(status_code=410, detail="This order was refunded.")
+    if not order.get("paddle_transaction_id"):
+        raise HTTPException(status_code=409, detail="Payment has not started.")
+
     _require_paddle(settings)
-
-    transaction = _paddle_request("GET", f"/transactions/{req.transaction_id}", settings)
-    status = transaction.get("status")
-    custom = transaction.get("custom_data") or {}
-
-    if status not in SETTLED_STATUSES:
-        raise HTTPException(status_code=409, detail=f"Payment not completed. Status: {status}")
-    if custom.get("user_id") != user["id"]:
-        raise HTTPException(status_code=403, detail="Payment does not belong to this user.")
-    if custom.get("sheet_id") != req.sheet_id:
-        raise HTTPException(status_code=400, detail="Sheet ID mismatch.")
-
+    transaction = _paddle_request("GET", f"/transactions/{order['paddle_transaction_id']}", settings)
+    if transaction.get("status") not in SETTLED_STATUSES:
+        raise HTTPException(status_code=409, detail="Payment is not complete yet.")
     try:
-        _record_purchase(
-            supabase, user["id"], req.sheet_id, req.transaction_id, _amount_paid_usd(transaction)
-        )
-    except Exception as e:
-        logger.error(f"Failed to record Paddle purchase {req.transaction_id}: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail="Payment received but not yet recorded. It will appear in your library shortly.",
-        )
-
-    return VerificationResponse(
-        success=True,
-        message="Payment verified successfully.",
-        sheet_id=req.sheet_id,
-    )
+        recorded = _record_payment(supabase, transaction, settings)
+    except Exception as exc:
+        logger.error("Could not record payment for order %s: %s", order_id, exc)
+        raise HTTPException(status_code=500, detail="Payment received. Your sheet will appear in your library shortly.")
+    return {"order_id": order_id, "status": (recorded or {}).get("status", "pending")}
 
 
 # ──────────────────────────────────────────────
@@ -272,12 +219,16 @@ def _verify_signature(raw_body: bytes, header: Optional[str], secret: str) -> bo
     return hmac.compare_digest(expected, h1)
 
 
-async def handle_paddle_webhook(
-    raw_body: bytes,
-    signature: Optional[str],
-    supabase: Client,
-    settings: Settings,
-) -> dict:
+def _ends_access(adjustment: dict) -> bool:
+    """A full refund or a chargeback. A partial refund keeps the sheet."""
+    if adjustment.get("status") != "approved":
+        return False
+    if adjustment.get("action") == "chargeback":
+        return True
+    return adjustment.get("action") == "refund" and adjustment.get("type") != "partial"
+
+
+def handle_webhook(raw_body: bytes, signature: Optional[str], supabase: Client, settings: Settings) -> dict:
     if not settings.paddle_webhook_secret:
         raise HTTPException(status_code=503, detail="Paddle webhook is not configured.")
     # Verify against the exact bytes received — re-serialising parsed JSON
@@ -288,26 +239,23 @@ async def handle_paddle_webhook(
     event = json.loads(raw_body)
     event_type = event.get("event_type")
     data = event.get("data") or {}
-
     try:
         if event_type in ("transaction.completed", "transaction.paid"):
-            custom = data.get("custom_data") or {}
-            if custom.get("user_id") and custom.get("sheet_id"):
-                _record_purchase(
-                    supabase, custom["user_id"], custom["sheet_id"], data["id"], _amount_paid_usd(data)
-                )
-            else:
-                logger.warning(f"Paddle {event_type} {data.get('id')} has no sheet custom_data; ignored")
+            if not _record_payment(supabase, data, settings):
+                # Someone paid and we cannot say for what. Needs a person.
+                logger.error("PAYMENT WITHOUT ORDER: Paddle transaction %s, custom_data %s",
+                             data.get("id"), data.get("custom_data"))
 
-        elif event_type == "adjustment.updated":
-            # A refund is final once approved. Downloads gate on
-            # status="completed", so this revokes access.
-            if data.get("action") == "refund" and data.get("status") == "approved":
-                supabase.table("purchases").update({"status": "refunded"}).eq(
-                    "payment_id", data.get("transaction_id")
-                ).execute()
-    except Exception as e:
-        logger.error(f"Paddle webhook {event_type} failed: {e}")
+        # Both events: Paddle approves most live refunds at once, and then only
+        # `created` is sent. `updated` is sent when approval came later.
+        elif event_type in ("adjustment.created", "adjustment.updated") and _ends_access(data):
+            changed = (supabase.table("orders")
+                       .update({"status": "refunded", "refunded_at": data.get("updated_at") or data.get("created_at")})
+                       .eq("paddle_transaction_id", data.get("transaction_id"))
+                       .neq("status", "refunded").execute().data)
+            logger.info("Refund on %s ended access to %s order(s)", data.get("transaction_id"), len(changed or []))
+    except Exception as exc:
+        # A 500 makes Paddle send it again, which is what recovers a lost write.
+        logger.error("Paddle webhook %s failed: %s", event_type, exc)
         raise HTTPException(status_code=500, detail="Webhook processing failed.")
-
     return {"received": True}
